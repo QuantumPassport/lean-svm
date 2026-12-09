@@ -90,7 +90,7 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
     if isNegBool rhs && lhs.isConstOf ``Bool.true then return false
     return relates fv lhs rhs && !(← trivialInWitness fv e)
   | .app (.app (.app (.app (.app (.const ``Membership.mem _) _) _) _) collection) member =>
-    return relates fv collection member
+    return relates fv collection member && !(← trivialInWitness fv e)
   | .app (.app (.const ``Iff _) lhs) rhs =>
     -- A proposition witness can itself be defined by an equivalence.
     return lhs != rhs && (lhs == .fvar fv || rhs == .fvar fv)
@@ -103,11 +103,11 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
       !(← trivialInWitness fv e)
   | .app (.const ``Not _) _ | .app (.app (.app (.const ``Ne _) _) _) _ => return false
   | .forallE n dom body bi =>
-    -- A bounded universal can constrain a collection by imposing a property on its members.
+    -- A bounded universal can constrain a collection by imposing a non-tautological property on its members.
     if dom.isAppOfArity ``Membership.mem 5 then
       let args := dom.getAppArgs
       if containsFVar fv args[3]! && (body.find? (· == args[4]!)).isSome then
-        return true
+        return !(← trivialInWitness fv e)
     -- Implication `P → Q` (non-dependent Prop premise): the witness may be vacuously chosen to
     -- falsify `P`, so occurrences inside either side never count as constraining it.
     if !body.hasLooseBVar 0 && (← isProp dom) then return false
@@ -125,7 +125,8 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
     | .fvar _ => isProp e
     | .const name _ =>
       let some (.inductInfo _) := (← getEnv).find? name | return false
-      isProp e
+      if !(← isProp e) then return false
+      return !(← trivialInWitness fv e)
     | _ => return false
 
 /-- Walk a proposition under binders and collect warnings for suspicious existentials. -/
@@ -141,6 +142,10 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
   | .app (.app (.const ``Or _) p) q
   | .app (.app (.const ``Iff _) p) q =>
     return (← scanExpr thmName p fuel seen) ++ (← scanExpr thmName q fuel seen)
+  | .app (.app (.app (.const ``Eq _) ty) lhs) rhs =>
+    if ty.isProp then
+      return (← scanExpr thmName lhs fuel seen) ++ (← scanExpr thmName rhs fuel seen)
+    else return #[]
   | .app (.app (.app (.app (.app (.const ``ite _) _) _) _) t) f =>
     return (← scanExpr thmName t fuel seen) ++ (← scanExpr thmName f fuel seen)
   | .app (.app (.app (.app (.app (.const ``dite _) _) c) _) t) f =>
@@ -156,10 +161,16 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
       let instBody := pred.beta #[fvar]
       let fv := fvar.fvarId!
       let mut warns : Array String := #[]
+      if ← isProp dom then
+        if dom.isConstOf ``True then
+          warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
+        return warns ++ (← scanExpr thmName dom fuel seen) ++ (← scanExpr thmName instBody fuel seen)
       if !containsFVar fv instBody then
         warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
       else if !(← hasBindingConstraint fv instBody 8 {}) then
         warns := warns.push s!"{thmName}: UNCONSTRAINED existential binder `{n}` (no binding relation)"
+      else if ← trivialInWitness fv instBody then
+        warns := warns.push s!"{thmName}: TAUTOLOGICAL existential binder `{n}` (body holds for all values)"
       return warns ++ (← scanExpr thmName instBody fuel seen)
   | _ =>
     if let some (body, seen) ← unfoldProp? e fuel seen then
