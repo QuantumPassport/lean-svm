@@ -541,6 +541,42 @@ theorem processOpenSlot_live {pp idx : Ptr} {s : SvmState} (side : UInt8) (qty m
   obtain ⟨t, hrun, hslot, hl, hdep⟩ := core
   exact ⟨t, hrun, hslot, hl, hdep, by rw [hl, hdep]; exact hSolv⟩
 
+/-! ### Multi-Account Step Frames (`AccountFrameAuto`) -/
+
+open AccountFrameAuto in
+/-- **Account frame for `OpenSlot`**: the header phase and the slot phase of `processOpenSlot`
+    compose (`svm_step_compose`) into one stack-free `StepFrame` over the pool header and the
+    opened slot. Refining the pool account of a pairwise-disjoint account list into these two
+    regions shows that the user and vault token balances (SPL `amount`, offset 64) are unchanged. -/
+theorem processOpenSlot_account_frame {pp idx ua va : Ptr} {side : UInt8} {qty margin price : UInt64}
+    {s s' : SvmState} (hv : SpanValid pp POOL_SIZE) (hIdx : idx.toNat < NUM_SLOTS.toNat)
+    (hHi : s.stackSp.toNat ≤ STACK_MEM_HI.toNat)
+    (hAccts : DisjointSpans [(pp, POOL_SIZE), (ua, 165), (va, 165)])
+    (hvU : SpanValid ua 165) (hvV : SpanValid va 165)
+    (h : processOpenSlot pp idx side qty margin price s = .ok () s') :
+    let slot := pp + PoolHdr.size + idx * PositionSlot.size
+    StepFrame (WallOf [(pp, PoolHdr.size), (slot, PositionSlot.size)]) 0 s s' ∧
+      s'.readU64 (ua + 64) = s.readU64 (ua + 64) ∧ s'.readU64 (va + 64) = s.readU64 (va + 64) := by
+  intro slot
+  have hf := poolLayout.frame_of_spanValid hv
+  have hvH : SpanValid pp PoolHdr.size := poolLayout.hdr_spanValid hf
+  have hvS : SpanValid slot PositionSlot.size := poolLayout.slot_spanValid hf hIdx
+  have hHS : spansDisjoint pp PoolHdr.size slot PositionSlot.size := poolLayout.hdr_disj_slot hf hIdx
+  have hSlotAt : slot.toNat = pp.toNat + 64 + idx.toNat * 32 := hf.slotPtr_toNat hIdx
+  unfold processOpenSlot at h
+  svm_symexec h 5 with hHdr hHdrStack -- check the slot, lock the margin, check the deposits
+  svm_symexec h with hSlot hSlotStack -- write the five slot fields
+  have frame : StepFrame (WallOf [(pp, PoolHdr.size), (slot, PositionSlot.size)]) 0 s s' := by
+    svm_step_compose
+  have hRegions : DisjointSpans [(pp, PoolHdr.size), (slot, PositionSlot.size), (ua, 165), (va, 165)] :=
+    hAccts.refine (ws := [(pp, PoolHdr.size), (slot, PositionSlot.size)]) (by svm_within)
+      (by svm_disjoint_spans)
+  have hU : AccMemUnchanged s s' ua 165 :=
+    frame.unchanged_at hRegions (i := 2) (by simp) (by svm_wall_sub) hvU hHi
+  have hV : AccMemUnchanged s s' va 165 :=
+    frame.unchanged_at hRegions (i := 3) (by simp) (by svm_wall_sub) hvV hHi
+  exact ⟨frame, (hU.readU64 hvU (by decide)).symm, (hV.readU64 hvV (by decide)).symm⟩
+
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedPerpPool.")
 

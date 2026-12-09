@@ -53,3 +53,4 @@ import LeanSVM.Verify.LoopAuto
 import LeanSVM.Verify.TxEnv
 import LeanSVM.Verify.DispatchAuto
 import LeanSVM.Verify.SplTransferAuto
+import LeanSVM.Verify.AccountFrameAuto

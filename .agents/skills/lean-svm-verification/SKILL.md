@@ -317,6 +317,13 @@ unsigned; `open` it to activate the scoped `svm_symexec` rules) and exact TLV ex
 guards for Token-2022 accounts and mints. See [§32. SplTransferAuto](references/spl-transfer-auto.md)
 for checked examples.
 
+**C16. Multi-account step frames.** `LeanSVM.Verify.AccountFrameAuto` replaces per-program frame
+records, walls and step bundles. It provides `StepFrame W k s s'` (memory outside `W` above `stackSp`,
+stack spend `k`, slot), `AccRegion`, `WallOf` and `DisjointSpans`, and bridges to `commitTx`. Use
+`svm_step_compose` to chain steps, including `svm_symexec` accumulators, and `svm_wall_sub`,
+`svm_disjoint_spans` and `svm_within` for footprint and disjointness goals.
+See [§31. AccountFrameAuto](references/account-frame-auto.md) for checked examples.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
