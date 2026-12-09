@@ -2103,13 +2103,14 @@ namespace FrameClose
 open Lean Meta Elab Tactic Engine
 
 /-- A local frame: `memEqOutside dst.mem src.mem region`, optionally a `SymFrame`. -/
-private structure Edge where
+structure Edge where
   src : Expr
   dst : Expr
   region : Expr
   mem : Expr
   frame? : Option Expr := none
   reverseFrame? : Option Expr := none
+  writeEq? : Option Expr := none
 
 private def lamRegion (bound W : Expr) : MetaM Expr :=
   withLocalDeclD `x (mkConst ``UInt64) fun x => do
@@ -2126,7 +2127,8 @@ private def frameEdge (h W a b : Expr) : MetaM Edge := do
     src := a, dst := b, region := ← lamRegion sp W
     mem := ← mkAppM ``memEq_of_frame #[h], frame? := some h }
 
-private def edgeOf? (h t : Expr) : MetaM (Option Edge) := do
+/-- Recognize a memory transition from a local proof and its type. -/
+def edgeOf? (h t : Expr) : MetaM (Option Edge) := do
   let mk (thm : Name) := mkAppM thm #[h]
   if t.isAppOfArity ``SymFrame 3 then
     return some (← frameEdge h (t.getArg! 0) (t.getArg! 1) (t.getArg! 2))
@@ -2156,6 +2158,11 @@ private def edgeOf? (h t : Expr) : MetaM (Option Edge) := do
         mem := ← mkAppM ``And.left #[effects], frame? := some (← mk ``SymFrame.pubkeyCopy_frame) }
   let (h, t) ← match runParts? t with
     | some (_, _, fn, s, ok) =>
+      let fn ← if fn.getAppFn.constName?.any (fun
+        | .str _ n => n.startsWith "set_"
+        | _ => false) then
+        pure ((← unfoldDefinition? fn).getD fn)
+        else pure fn
       if let some pf ← writeEqOfRun? h fn s ok then pure (pf, ← instantiateMVars (← inferType pf))
       else pure (h, t)
     | none => pure (h, t)
@@ -2183,7 +2190,7 @@ private def edgeOf? (h t : Expr) : MetaM (Option Edge) := do
       let a := rhs.getArg! 0
       let q := rhs.getArg! 1
       return some { src := a, dst := lhs, region := ← mkAppM ``WSpan #[q, mkNatLit w],
-                    mem := ← mk memThm, frame? := some (← mk frThm) }
+                    mem := ← mk memThm, frame? := some (← mk frThm), writeEq? := some h }
   if rhs.isAppOfArity ``withStackSp 2 then
     let hm ← mkAppM ``congrArg #[mkConst ``SvmState.mem, h]
     return some { src := rhs.getArg! 0, dst := lhs, region := ← mkFalseFn,
@@ -2199,7 +2206,8 @@ where
   mkFalseFn : MetaM Expr :=
     withLocalDeclD `x (mkConst ``UInt64) fun x => mkLambdaFVars #[x] (mkConst ``False)
 
-private def collectEdges : MetaM (Array Edge) := do
+/-- Index the memory transitions visible in the local context. -/
+def collectEdges : MetaM (Array Edge) := do
   let mut out := #[]
   for d in ← getLCtx do
     if d.isImplementationDetail then continue
@@ -2208,7 +2216,7 @@ private def collectEdges : MetaM (Array Edge) := do
   return out
 
 /-- Simple paths from `src` to `dst`, shortest first. -/
-private def paths (edges : Array Edge) (src dst : Expr) (undirected : Bool)
+def paths (edges : Array Edge) (src dst : Expr) (undirected : Bool)
     (needFrame : Bool := false) : Array (List (Edge × Bool)) := Id.run do
   let mut out : Array (List (Edge × Bool)) := #[]
   let mut queue : Array (Expr × List (Edge × Bool) × List Expr) := #[(src, [], [src])]
@@ -2344,12 +2352,12 @@ private def proveSide (g : MVarId) : TacticM Unit := do
   throwError "svm_frame_close: cannot prove{indentExpr t}"
 
 /-- `AccMemUnchanged a b p n` along local frames. -/
-def proveUnch (g : MVarId) : TacticM Unit := g.withContext do
+def proveUnch (g : MVarId) (graph : Option (Array Edge) := none) : TacticM Unit := g.withContext do
   let t := (← instantiateMVars (← g.getType)).consumeMData
   let (a, b, p, n) := (t.getArg! 0, t.getArg! 1, t.getArg! 2, t.getArg! 3)
   if a == b then g.assign (← mkAppM ``AccMemUnchanged.refl #[a, p, n]); return
   if ← g.assumptionCore then return
-  for path in paths (← collectEdges) a b true do
+  for path in paths (← graph.getDM collectEdges) a b true do
     let saved ← saveState
     try
       let mut acc : Option Expr := none
@@ -2370,14 +2378,15 @@ def proveUnch (g : MVarId) : TacticM Unit := g.withContext do
     avoids [{p}, {p} + {n})"
 
 /-- `memEqOutside b.mem a.mem T` along local frames, widening every region into `T`. -/
-def proveMemEq (g : MVarId) (a b T : Expr) : TacticM Unit := g.withContext do
+def proveMemEq (g : MVarId) (a b T : Expr)
+    (graph : Option (Array Edge) := none) : TacticM Unit := g.withContext do
   let goal ← instantiateMVars (← g.getType)
   if ← g.assumptionCore then return
   if a == b then
     let mem ← mkAppM ``SvmState.mem #[a]
     g.assign (← mkAppM ``memEqOutside_refl #[mem, T])
     return
-  for path in paths (← collectEdges) a b true do
+  for path in paths (← graph.getDM collectEdges) a b true do
     let saved ← saveState
     try
       let mut acc : Option Expr := none
@@ -2402,12 +2411,12 @@ def proveMemEq (g : MVarId) (a b T : Expr) : TacticM Unit := g.withContext do
     fits inside the footprint{indentExpr T}"
 
 /-- `SymFrame W a b` along `SymFrame`-capable frames. -/
-def proveFrame (g : MVarId) : TacticM Unit := g.withContext do
+def proveFrame (g : MVarId) (graph : Option (Array Edge) := none) : TacticM Unit := g.withContext do
   let t := (← instantiateMVars (← g.getType)).consumeMData
   let (W, a, b) := (t.getArg! 0, t.getArg! 1, t.getArg! 2)
   if a == b then g.assign (← mkAppM ``SymFrame.refl #[W, a]); return
   if ← g.assumptionCore then return
-  for path in paths (← collectEdges) a b false (needFrame := true) do
+  for path in paths (← graph.getDM collectEdges) a b false (needFrame := true) do
     let saved ← saveState
     try
       let mut acc : Option Expr := none
@@ -2464,7 +2473,8 @@ private def readLemma? (lhs rhs : Expr) : MetaM (Option Name) := do
       return if ← sameExcept 0 then some agree else none
   return none
 
-private def proveRead (g : MVarId) (thm : Name) : TacticM Unit := g.withContext do
+private def proveRead (g : MVarId) (thm : Name)
+    (graph : Option (Array Edge)) : TacticM Unit := g.withContext do
   let goal ← instantiateMVars (← g.getType)
   let c ← mkConstWithFreshMVarLevels thm
   let (args, bis, _) ← forallMetaTelescopeReducing (← inferType c)
@@ -2476,30 +2486,30 @@ private def proveRead (g : MVarId) (thm : Name) : TacticM Unit := g.withContext 
     let ty := (← instantiateMVars (← m.getType)).consumeMData
     let m' ← mkFreshExprSyntheticOpaqueMVar ty
     m.assign m'
-    if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId!
+    if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId! graph
     else proveSide m'.mvarId!
   g.assign (← instantiateMVars e)
 
 /-- Close read-preservation, `SymFrame`, `MemStackOr`, `MemBelowSpOr`, `MemBelowBoundOr`,
     `memEqOutside`, `AccMemUnchanged` and `HdrEq` goals from the local frames, exact state
     equations and stack facts, chaining intermediate states by breadth-first search. -/
-def frameClose (g : MVarId) : TacticM Unit := g.withContext do
+def frameClose (g : MVarId) (graph : Option (Array Edge) := none) : TacticM Unit := g.withContext do
   let t := (← instantiateMVars (← g.getType)).consumeMData
   if ← g.assumptionCore then return
-  if t.isAppOfArity ``AccMemUnchanged 4 then return ← proveUnch g
-  if t.isAppOfArity ``SymFrame 3 then return ← proveFrame g
+  if t.isAppOfArity ``AccMemUnchanged 4 then return ← proveUnch g graph
+  if t.isAppOfArity ``SymFrame 3 then return ← proveFrame g graph
   if t.isAppOfArity ``MemStackOr 3 then
     let hi ← mkAppM ``UInt64.toNat #[mkConst ``STACK_MEM_HI]
-    return ← proveMemEq g (t.getArg! 0) (t.getArg! 1) (← lamRegion hi (t.getArg! 2))
+    return ← proveMemEq g (t.getArg! 0) (t.getArg! 1) (← lamRegion hi (t.getArg! 2)) graph
   if t.isAppOfArity ``MemBelowSpOr 3 then
     let a := t.getArg! 0
     let sp ← mkAppM ``UInt64.toNat #[← mkAppM ``SvmState.stackSp #[a]]
-    return ← proveMemEq g a (t.getArg! 1) (← lamRegion sp (t.getArg! 2))
+    return ← proveMemEq g a (t.getArg! 1) (← lamRegion sp (t.getArg! 2)) graph
   if t.isAppOfArity ``MemBelowBoundOr 4 then
-    return ← proveMemEq g (t.getArg! 1) (t.getArg! 2) (← lamRegion (t.getArg! 0) (t.getArg! 3))
+    return ← proveMemEq g (t.getArg! 1) (t.getArg! 2) (← lamRegion (t.getArg! 0) (t.getArg! 3)) graph
   if t.isAppOfArity ``memEqOutside 3 then
     if let (some b, some a) := (stateOfMem? (t.getArg! 0), stateOfMem? (t.getArg! 1)) then
-      return ← proveMemEq g a b (t.getArg! 2)
+      return ← proveMemEq g a b (t.getArg! 2) graph
   if t.isAppOfArity ``WireAuto.CpiBufAuto.HdrEq 3 then
     let (s, s', acc) := (t.getArg! 0, t.getArg! 1, t.getArg! 2)
     let hv ← mkFreshExprSyntheticOpaqueMVar (← mkAppM ``SpanValid #[acc, ← mkNumeral
@@ -2507,18 +2517,18 @@ def frameClose (g : MVarId) : TacticM Unit := g.withContext do
     proveSide hv.mvarId!
     let hu ← mkFreshExprSyntheticOpaqueMVar (← mkAppM ``AccMemUnchanged #[s, s', acc,
       ← mkNumeral (mkConst ``UInt64) 88])
-    proveUnch hu.mvarId!
+    proveUnch hu.mvarId! graph
     g.assign (← mkAppM ``WireAuto.CpiBufAuto.HdrEq.of_unchanged #[hv, hu])
     return
   if let some (_, lhs, rhs) := t.eq? then
     if lhs == rhs then g.assign (← mkEqRefl lhs); return
-    if let some thm ← readLemma? lhs rhs then return ← proveRead g thm
-    if ← readback g lhs then return
-    if ← readback g rhs (symm := true) then return
+    if let some thm ← readLemma? lhs rhs then return ← proveRead g thm graph
+    if ← readback g lhs graph then return
+    if ← readback g rhs graph (symm := true) then return
   throwError "svm_frame_close: unsupported goal{indentExpr t}"
 where
   /-- `R s' p = v` from a local write `b = a.writeXX p v` and preservation from `b` to `s'`. -/
-  readback (g : MVarId) (lhs : Expr) (symm := false) : TacticM Bool := g.withContext do
+  readback (g : MVarId) (lhs : Expr) (graph : Option (Array Edge)) (symm := false) : TacticM Bool := g.withContext do
     let lhs := lhs.consumeMData
     let readers : List (Name × Name × Name) :=
       [(``SvmState.readU8, ``SvmState.writeU8, ``readU8_of_written),
@@ -2550,7 +2560,7 @@ where
             let ty := (← instantiateMVars (← m.getType)).consumeMData
             let m' ← mkFreshExprSyntheticOpaqueMVar ty
             m.assign m'
-            if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId! else proveSide m'.mvarId!
+            if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId! graph else proveSide m'.mvarId!
           g'.assign (← instantiateMVars e)
           return true
         catch _ => saved.restore
