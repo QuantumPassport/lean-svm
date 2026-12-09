@@ -354,3 +354,15 @@ Standalone import (not in `import LeanSVM.Verify`); imports `TxBuilderAuto`, `Wi
 | `svm_fwd_step`, `svm_fwd` (`using […]`) | O(1) hash-table `Lean.Meta` forward evaluator over `m s = .ok r s'`, `∃ t, …`, `ExecOk`, `ExecFramed`, `TxExecState`, `TxExecution`. |
 | `svm_tx_step b [dirty […]] [using […]]` | End-to-end `ProgramAgaveStep` compiler via `ProgramAgaveStep.targetTx` (`AgaveTxBounds` + `CommitCoverage` + `MultiSlotPost`). |
 | `fwd_to_agaveStep`, `fwd_to_agaveTrace_{snoc,cons}`, `commitSlot_read{U8,U16,U32,U64,Pubkey,Struct,StructAt}`, `commitSlot_{dataSize,meta}` | Direct trace composition and committed-slot ByteArray readbacks (no manual `sliceBytes` unfolding). |
+
+## 25. `SymExec` (`import LeanSVM.Verify.SymExec`)
+
+Standalone import (not in `import LeanSVM.Verify`); imports `PeelFrameAuto`, `WireAuto`, `MathAuto`, `TypedStruct`, `Hygiene`. Namespace `LeanSVM.Verify.SymExec`.
+
+| Symbol | Purpose |
+|---|---|
+| `WSpan a n x`, `WSpan.iff_inSpan` | Exact mod-`2^64` write footprint (stores need no no-wrap premise; `svm_frame_close` converts to `inSpan`). |
+| `MemBelowBoundOr`, `MemBelowSpOr`, `SymFrame W s s'`, `withStackSp`, `SymFrame.{refl,trans,weaken,to_memStackOr,of_*,*_preserved}` | Composable relational frame (`mem`, `spLe`, `slotEq`) & read-preservation algebra. |
+| `step_*` (90 guard-preserving bind eliminators) | Exact single-step eliminators across `require`, `load/store*`, `check*`, `parse*`, `unpack*`, `pubkey*`, `checked*64`, `mulDiv64`, `pubkeyCopy`, `zeroWords`, `stackAlloc`, `log64`, `svm_struct` setters. |
+| `svm_symexec h [n] [using […]] [with hF hS]`, `svm_symexec_step h` (`+split`) | O(1) hash-table `Lean.Meta` symbolic executor naming `s₁, s₂, …`, preserving every guard, accumulating `hframe` + `hstack`. |
+| `svm_frame_close` | `Lean.Meta` BFS transitive frame-chainer closing multi-hop read preservation, read-after-write, `svm_struct`/codec reads, `accKey`/`accOwner`, `SymFrame`, `MemStackOr`, `MemBelowSpOr`, `AccMemUnchanged`, and `HdrEq` in one line. |

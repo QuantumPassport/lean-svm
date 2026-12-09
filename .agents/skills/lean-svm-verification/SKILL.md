@@ -280,6 +280,11 @@ example {c metas signers ix progId n} {b : TxSlotBundle c metas signers ix progI
 - `svm_tx_step b [dirty […]] [using […]]`: end-to-end `ProgramAgaveStep` compiler tactic going through the real `ProgramAgaveStep.targetTx` (`AgaveTxBounds` + `CommitCoverage` + `MultiSlotPost` + `CleanAccounts`).
 - `fwd_to_agaveStep` / `fwd_to_agaveTrace_{snoc,cons}` + `commitSlot_read{U8,U16,U32,U64,Pubkey,Struct,StructAt}` / `commitSlot_{dataSize,meta}`: direct committed-slot ByteArray readbacks without manual `sliceBytes`/`Array.ofFn` unfolding.
 
+**C10. `Lean.Meta` symbolic execution & BFS auto-framing engine (`LeanSVM.Verify.SymExec`; explicit `import LeanSVM.Verify.SymExec`).** Standalone import (namespace `LeanSVM.Verify.SymExec`, imports `PeelFrameAuto`, `WireAuto`, `MathAuto`, `TypedStruct`, `Hygiene`):
+- `WSpan a n x` (exact mod-`2^64` write footprint requiring no no-wrap side condition on stores; `WSpan.iff_inSpan` converts back), `MemBelowBoundOr`, `MemBelowSpOr`, `SymFrame W s s'` (`mem`, `spLe`, `slotEq`) with `.refl`/`.trans`/`.weaken`/`.to_memStackOr` + `of_*` primitive frames + `*_preserved` read lemmas + 90 guard-preserving `step_*` eliminators.
+- `svm_symexec h [n] [using [rule | def]] [with hF hS]` / `svm_symexec_step h` (`+split` for undecided branches): O(1) hash-table `TacticM` engine stepping `SolanaM` hypotheses forward, preserving every guard, naming intermediate states `s₁, s₂, …`, and accumulating `hframe : SymFrame …` + `hstack : StackStep …` at ~1/4 default heartbeats on 25-step handlers.
+- `svm_frame_close`: BFS transitive frame-chainer over local `SymFrame`, `MemStackOr`, `MemBelowSpOr`/`BoundOr`, `memEqOutside`, `AccMemUnchanged`, `HdrEq`, and exact state equations — closes N-step read preservation, read-after-write, `svm_struct`/codec reads, `accKey`/`accOwner`, and frame inclusion in one line.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -291,7 +296,7 @@ Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.so
 
 ### 3.5 Module Map & Full API Reference
 
-See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–24 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`, `WireAuto`, `HandlerAuto`, `StructFrameAuto`, `TxForward`). Core modules:
+See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–25 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`, `WireAuto`, `HandlerAuto`, `StructFrameAuto`, `TxForward`, `SymExec`). Core modules:
 - `LeanSVM.Verify.Memory` — `Pubkey`, SPL Token v1 constants/accessors, `inSpan`/`spansDisjoint`/`memEqRange`/`memEqOutside`, stack discipline.
 - `LeanSVM.Verify.Pure` — `PureM` combinators & instances for all read-only primitives & `Input.parse*`.
 - `LeanSVM.Verify.Specs` — `LawfulMonad SolanaM`, `WP`/`WPMonad`, `_ok_iff`/`_succeeds`, `@[spec]` triples.
