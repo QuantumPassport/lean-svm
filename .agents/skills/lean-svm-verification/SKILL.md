@@ -199,7 +199,6 @@ example : TypedStructCodec Vault := svm_codec Vault
 **B. Forward symbolic execution (`LeanSVM.Verify.SvmPeel`).** Replaces hand-written `bind_ok_elim` towers:
 
 ```lean
-import LeanSVM.Verify
 open LeanSVM LeanSVM.Verify LeanSVM.Verify.SvmPeel
 
 example (acc : AccountView) (s s' : SvmState) (h : myHandler acc s = .ok () s') : … := by
@@ -295,6 +294,11 @@ See [§28. ConstructiveAuto](references/constructive-auto.md) for checked exampl
 check/fold, stride-mutation and forward-execution principles for `go (i n : UInt64)` loops, with the
 `svm_loop_eqs`, `svm_loop_frame`, `svm_loop_check`, `svm_loop_inv` and `svm_loop_fwd` tactics.
 See [§30. LoopAuto](references/loop-auto.md) for checked examples.
+**C12. Transaction environments and handler wiring.** Bundle exact serialized preconditions
+with `TxEnv` and add commit geometry with `AgaveTxEnv`. Use `svm_peel_accounts` for cursor
+and guard facts, `svm_peel_cpi` for decoded calls and writeback frames, and
+`svm_wire_handler` for a successful entrypoint and its Agave commit.
+See [§29. TxEnv and DispatchAuto](references/dispatch-auto.md) for checked examples.
 
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 

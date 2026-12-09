@@ -50,3 +50,5 @@ import LeanSVM.Verify.StructUpdateAuto
 import LeanSVM.Verify.ConstructiveAuto
 import LeanSVM.Verify.ScopedPda
 import LeanSVM.Verify.LoopAuto
+import LeanSVM.Verify.TxEnv
+import LeanSVM.Verify.DispatchAuto
