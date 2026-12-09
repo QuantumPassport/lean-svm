@@ -311,6 +311,12 @@ of unfolding every field of `S.read`, so a 35-field record closes in under 1,500
 `StructFrameAuto` now imports `StructUpdateAuto`.
 See [§27. StructUpdateAuto](references/struct-update-auto.md) for checked examples.
 
+**C15. SPL transfers and Token-2022 guards.** `LeanSVM.Verify.SplTransferAuto` gives one post-state
+spec for every classic SPL `TransferChecked` path (distinct, self, delegated, native wSOL; signed and
+unsigned; `open` it to activate the scoped `svm_symexec` rules) and exact TLV extension-rejection
+guards for Token-2022 accounts and mints. See [§32. SplTransferAuto](references/spl-transfer-auto.md)
+for checked examples.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

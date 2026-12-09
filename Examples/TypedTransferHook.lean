@@ -8,6 +8,7 @@ import LeanSVM.Verify.TypedAccounts
 import LeanSVM.Verify.TypedStruct
 import LeanSVM.Verify.TypedIx
 import LeanSVM.Verify.Token2022Specs
+import LeanSVM.Verify.SplTransferAuto
 import LeanSVM.Verify.FrameAuto
 import LeanSVM.Verify.MathAuto
 
@@ -146,5 +147,39 @@ theorem writePolicy_frame {config maxTransfer : UInt64} {paused : UInt8} {s s' :
   have ⟨_, wPause⟩ := HookConfig.read_after_set_paused config paused mid s' span hPause
   unfold StructMemWrites at wMax wPause
   svm_frame
+
+open LeanSVM.Verify.SplTransferAuto LeanSVM.Verify.Token2022Specs LeanSVM.Token2022.ExtensionType in
+/-- Stricter hook-source policy (not wired into `entrypoint`): the live transfer flag, no `CpiGuard`
+    extension and a non-native (non-wSOL) source, each checked on the same account data. -/
+@[inline] def executeGuards (source : AccountView) : SolanaM Unit := do
+  requireTransferringFlag source
+  requireNoExtension (AccountView.dataPtr source) (← AccountView.dataLen source) CpiGuard
+  requireNonNativeAccount source
+
+open LeanSVM.Verify.SplTransferAuto LeanSVM.Verify.Token2022Specs LeanSVM.Token2022.ExtensionType in
+/-- **Token-2022 guard showcase**: success certifies the hook flag, the absence of `CpiGuard` among the
+    reachable TLV entries (`findExtensionOffset_zero_absent`), and a zero `is_native` tag. -/
+theorem executeGuards_sound {source : AccountView} {s s' : SvmState}
+    (h : executeGuards source s = .ok () s') :
+    s' = s ∧ requireTransferringFlag source s = .ok () s ∧
+      (∀ payload, ¬ ExtensionAt s (AccountView.dataPtr source) CpiGuard
+        (s.readU64 (source + ABI.accDataLenOffset) - TLV_START_OFF) TLV_START_OFF payload) ∧
+      s.readU8 (AccountView.dataPtr source + 109) = 0 := by
+  unfold executeGuards at h
+  obtain ⟨_, hFlag, h⟩ := SvmPeel.bind_pureM_ok h
+  have h := SvmPeel.bind_dataLen_ok h
+  obtain ⟨_, hNoExt, hNative⟩ := SvmPeel.bind_pureM_ok h
+  obtain ⟨-, hType, -⟩ := requireTransferringFlag_spec hFlag
+  have long : TLV_START_OFF ≤ s.readU64 (source + ABI.accDataLenOffset) := hType.2.2.2.2.2.2.1
+  obtain ⟨-, hAbsent⟩ := requireNoExtension_spec hNoExt
+  obtain ⟨hSame, -, hNat8⟩ := requireNonNativeAccount_spec hNative
+  refine ⟨hSame, hFlag, ?_, hNat8⟩
+  rcases hAbsent with b | b | ⟨-, -, absent⟩
+  · exact absurd long (by rw [b]; decide)
+  · exact absurd long (by rw [b]; decide)
+  · exact absent
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedTransferHook.")
 
 end Examples.TypedTransferHook

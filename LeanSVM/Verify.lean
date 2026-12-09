@@ -52,3 +52,4 @@ import LeanSVM.Verify.ScopedPda
 import LeanSVM.Verify.LoopAuto
 import LeanSVM.Verify.TxEnv
 import LeanSVM.Verify.DispatchAuto
+import LeanSVM.Verify.SplTransferAuto
