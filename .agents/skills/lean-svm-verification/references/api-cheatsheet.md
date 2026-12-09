@@ -101,7 +101,7 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 
 ---
 
-> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, and §19 `PeelFrameAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
+> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, §19 `PeelFrameAuto`, and §20 `TxBuilderAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
 
 ## 8. `TypedStruct` — `svm_struct`
 
@@ -271,3 +271,15 @@ Standalone import (imports `FrameAuto`, `SvmPeel`, `Hygiene`); namespace `LeanSV
 | `FrameCtx2`/`3`/`4` (`.refl`, `.trans`, `.stackOnly`, `.stackOnly_mem`, `.upd1..4`, `.upd*_field`, `.preserves_outside`, `.preserves_other_struct`) | Stateful multi-struct readback + `MemStackOr` threading across updates and stack-only steps. |
 | `StackRoom`, `StackStep` (`.refl`, `.trans`, `.mono`, `.of_sp_eq`, `.room_after`, `.of_pureM`) | Composable stack-budget accounting (also exported under `LeanSVM.Verify.MathSpecs`). |
 | `pubkeyCopy_{memStackOr,stackSp,stackStep,preserves_outside}`, `zeroWords_{memStackOr,memStackOr_span,stackSp,stackStep,preserves_outside}` | Reusable framing lemmas for `CPI.pubkeyCopy` and `CPI.zeroWords`. |
+
+## 20. `TxBuilderAuto` (`import LeanSVM.Verify.TxBuilderAuto`)
+
+Standalone import (imports `ExecAuto`, `FrameAuto`, `Hygiene`); namespace `LeanSVM.Verify.TxBuilderAuto`.
+
+| Symbol | Purpose |
+|---|---|
+| `mkMetas`, `mkMetas_nodup`, `agaveTxBounds_of_slot_sizes`, `mkBundle` | Constructive distinct-key `TxAccMeta` list, `AgaveTxBounds`, and `TxSlotBundle` builders. |
+| `ixSlice`, `parseIxOnly_ok`, `parse1_ok`..`parse8_ok`, `nextCursor_chain_ok`, `slotHeader`, `readStruct`, `readIxByte`, `readIxWord`, `serializeTx_stackRoom`, `stackRoom` | Exact `serializeTx` parser, header, struct, ix, and initial `StackRoom` readbacks on a `TxSlotBundle`. |
+| `agaveStep_of_execOk`, `agaveStep_of_execFramed`, `agaveTrace_snoc`, `agaveTrace_snoc_execFramed`, `agaveTrace_cons_execFramed` | Lift `ExecOk` / `ExecFramed` straight into `ProgramAgaveStep` / `ProgramAgaveTrace` with `CleanAccounts` + `SlotReadback`. |
+| `mkIx1`, `mkIxU8`, `mkIxU8U64`, `mkIxU8U64U64`, `byteArrayReadU8` | Constructive instruction-data builders with `@[simp]` byte/word readback lemmas. |
+| `mkChainAcct`, `putChainAcct`, `putChainAcct_lookup_of_ne`, `setStructBytes`, `setStructBytes_readStruct`, `mkStructChainAcct`, `mkStructChainAcct_readStruct` | Account-database `ChainAcct` & typed-struct byte-buffer builders. |

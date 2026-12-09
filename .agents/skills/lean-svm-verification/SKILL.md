@@ -238,6 +238,12 @@ example (acc : AccountView) (s s' : SvmState) (h : myHandler acc s = .ok () s') 
 - Universal `SvmPeel.PureOp` instances for `parse0..9`, `parseIxOnly`, `parseStrict1..8`, `unpack1..8`, `checkSigner`/`Writable`/`Executable`/`Owned`/`Magic`/`OwnedMagic`/`Uninit`/`UninitErr`, `checkSystemProg`/`TokenProg`/`TokenOr2022Prog`, `pubkeyIsZero`, `requireKeyEq`/`Ne`, `loadPubkeyAt`, `readDataU*`, `readIxTag`/`U8`/`U64` + O(1) head-dispatched tactics `svm_peel_step_ext` / `svm_peel_ext_all`.
 - Multi-struct disjoint frames (`StructFrame2`/`3`/`4`, `StructFrame*.of_bundle`) & stateful contexts (`FrameCtx2`/`3`/`4` with `.refl`, `.trans`, `.stackOnly`, `.upd1..4`, `.upd*_field`, `.preserves_outside`).
 - Composable `StackStep` / `StackRoom` (re-exported to `LeanSVM.Verify.MathSpecs`) + `pubkeyCopy_{memStackOr,stackSp,stackStep,preserves_outside}` and `zeroWords_{memStackOr,memStackOr_span,stackSp,stackStep,preserves_outside}`.
+
+**C5. Constructive Solana transaction & trace builder (`LeanSVM.Verify.TxBuilderAuto`; explicit `import LeanSVM.Verify.TxBuilderAuto`).** Standalone import (namespace `LeanSVM.Verify.TxBuilderAuto`, imports `ExecAuto`, `FrameAuto`, `Hygiene`):
+- Metadata & bounds builders: `mkMetas`, `mkMetas_nodup`, `agaveTxBounds_of_slot_sizes`, `mkBundle`.
+- One-call `serializeTx` readbacks on `TxSlotBundle`: `parseIxOnly_ok`, `parse1_ok`..`parse8_ok`, `nextCursor_chain_ok`, `slotHeader`, `readStruct`, `readIxByte`, `readIxWord`, `serializeTx_stackRoom`, `stackRoom`.
+- `ExecOk` / `ExecFramed` → `ProgramAgaveStep` & `ProgramAgaveTrace` lifts: `agaveStep_of_execOk`, `agaveStep_of_execFramed`, `agaveTrace_snoc`, `agaveTrace_snoc_execFramed`, `agaveTrace_cons_execFramed`.
+- Constructive ix & account builders: `mkIx1`, `mkIxU8`, `mkIxU8U64`, `mkIxU8U64U64` (`@[simp]` readbacks), `mkChainAcct`, `putChainAcct`, `setStructBytes`, `mkStructChainAcct`.
 - Geometry: `slotSize`, `WithinSlot b i p w`, `slots_disjoint`, `slot_{base_span,subspan,data_subspan,data_span,spanValid}`, `account_stack_disjoint`, `fields_disjoint`, `base_field_disjoint`, `not_dirtyData_of_clean_slot`, `*_noWrap` pointer lemmas; field frames `{storeU64,storeU8,storePubkey}_preserves_other_field`, `addU64At_frame`, `subU64At_frame`.
 - **`svm_disj`** closes `spansDisjoint …`, `¬ inSpan …` and `¬ dirtyData b dirty x` goals from local hyps (`b.nonDup i = true`, `i ≠ j`, `SpanValid`, bounds on `off.toNat`, `i ∉ dirty`). **Use `Fin n` slot indices (`i j : Fin n`) with their local `nonDup`/`≠` proofs** — it then works cleanly; a bare `Nat` slot literal may need an explicit `Fin` index (`⟨k, hk⟩`) so `b.nonDup`/`i ≠ j` hyps match.
 - **`svm_frame`** closes `AccMemUnchanged`, `MemStackOr` (union/trans/weaken), and read-equality goals (`readU8`/`readU64`/`readPubkey`/`TypedStructCodec.read`/`svm_struct` `X.read`) from local `MemStackOr` frames and successful single-field writes (`storeU64`/`storeU8`/`storePubkeyAt`/`addU64At`/`subU64At`); calls `svm_disj` internally.
@@ -261,7 +267,7 @@ Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.so
 
 ### 3.5 Module Map & Full API Reference
 
-See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–19 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`). Core modules:
+See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–20 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`). Core modules:
 - `LeanSVM.Verify.Memory` — `Pubkey`, SPL Token v1 constants/accessors, `inSpan`/`spansDisjoint`/`memEqRange`/`memEqOutside`, stack discipline.
 - `LeanSVM.Verify.Pure` — `PureM` combinators & instances for all read-only primitives & `Input.parse*`.
 - `LeanSVM.Verify.Specs` — `LawfulMonad SolanaM`, `WP`/`WPMonad`, `_ok_iff`/`_succeeds`, `@[spec]` triples.
