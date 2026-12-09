@@ -355,6 +355,23 @@ theorem bind_checkUninitErr_ok {β : Type} {acc : AccountView} {err : UInt64}
     s.readU32 (acc + ABI.accDataOffset) = 0 ∧ f () s = .ok r s' :=
   bind_checkMagic_ok h
 
+theorem bind_checkExecutable_ok {β : Type} {acc : AccountView} {err : UInt64}
+    {f : Unit → SolanaM β} {r : β} {s s' : SvmState}
+    (h : (checkExecutable acc err >>= f) s = .ok r s') :
+    s.readU8 (acc + ABI.accIsExecutableOffset) ≠ 0 ∧ f () s = .ok r s' := by
+  obtain ⟨u, h1, h2⟩ := SvmPeel.bind_pureM_ok h
+  cases u
+  unfold checkExecutable at h1
+  obtain ⟨b, s1, hb, hreq⟩ := (bind_ok_iff _ _ () s s).mp h1
+  unfold AccountView.isExecutable at hb
+  obtain ⟨v, s2, h3, h4⟩ := (bind_ok_iff _ _ b s s1).mp hb
+  obtain ⟨hv, hs2⟩ := (rawLoadU8_ok_iff _ v s s2).mp h3
+  obtain ⟨hbv, hs1⟩ := (pure_ok_iff _ b s2 s1).mp h4
+  subst hs2 hs1
+  obtain ⟨hbt, _⟩ := (require_ok_iff b err () _ _).mp hreq
+  rw [hbv, hv] at hbt
+  exact ⟨bne_iff_ne.mp hbt, h2⟩
+
 theorem bind_checkSystemProg_ok {β : Type} {sysProg : AccountView} {f : Unit → SolanaM β}
     {r : β} {s s' : SvmState} (h : (CPI.checkSystemProg sysProg >>= f) s = .ok r s') :
     accKey s sysProg = systemProgId ∧ f () s = .ok r s' := by
@@ -442,8 +459,8 @@ theorem bind_readIxU64_ok {β : Type} {ix : ByteSlice} {off err : UInt64} {f : U
   exact ⟨by simpa using hge, h2⟩
 
 /-- Extended peel step that dispatches in O(1) by head constant for `pubkeyIsZero`,
-`requireKey*`, `check*`, `readDataU*`, `readIx*`, `loadPubkeyAt`, and `Input.parse*` before
-falling back to `SvmPeel.svm_peel_step`. -/
+`requireKey*`, `check*` (every `check*` arm, including `checkExecutable`, keeps its guard),
+`readDataU*`, `readIx*`, `loadPubkeyAt`, and `Input.parse*` before falling back to `SvmPeel.svm_peel_step`. -/
 elab "svm_peel_step_ext " h:ident : tactic => Lean.Elab.Tactic.withMainContext do
   let fvar ← Lean.Elab.Tactic.getFVarId h
   let ty ← Lean.instantiateMVars (← Lean.Meta.inferType (Lean.mkFVar fvar))
@@ -565,10 +582,16 @@ elab "svm_peel_step_ext " h:ident : tactic => Lean.Elab.Tactic.withMainContext d
     | some ``LeanSVM.Verify.unpack1 | some ``LeanSVM.Verify.unpack2
     | some ``LeanSVM.Verify.unpack3 | some ``LeanSVM.Verify.unpack4
     | some ``LeanSVM.Verify.unpack5 | some ``LeanSVM.Verify.unpack6
-    | some ``LeanSVM.Verify.unpack7 | some ``LeanSVM.Verify.unpack8
+    | some ``LeanSVM.Verify.unpack7 | some ``LeanSVM.Verify.unpack8 =>
+      -- Keep the parse result equation as `hp : parseK .. s = .ok a s` (never drop payloads).
+      let hp := Lean.mkIdentFrom h `hp
+      Lean.Elab.Tactic.evalTactic (← `(tactic|
+        (replace $h:ident := SvmPeel.bind_pureM_ok $h; obtain ⟨_, $hp:ident, $h:ident⟩ := $h;
+         svm_clean $h)))
+      return
     | some ``LeanSVM.Verify.checkExecutable =>
       Lean.Elab.Tactic.evalTactic (← `(tactic|
-        (replace $h:ident := SvmPeel.bind_pureM_ok $h; obtain ⟨_, _, $h:ident⟩ := $h;
+        (replace $h:ident := bind_checkExecutable_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h;
          svm_clean $h)))
       return
     | _ => pure ()
@@ -1420,6 +1443,20 @@ private theorem zeroWords_frame_test {base : Ptr} {s s' : SvmState}
     (h : CPI.zeroWords base 0 1 s = .ok () s') :
     MemStackOr s s' (inSpan base TestPool.size) ∧ s'.stackSp = s.stackSp :=
   ⟨zeroWords_memStackOr_span hv (by decide) h, zeroWords_stackSp h⟩
+
+/-- Grok Round 7 L1: `svm_peel_ext_all` keeps the `checkExecutable` guard payload. -/
+private example (acc : AccountView) (s s' : SvmState)
+    (h : (do checkExecutable acc 7; storeU8 acc 0 1 : SolanaM Unit) s = .ok () s') :
+    s.readU8 (acc + ABI.accIsExecutableOffset) ≠ 0 := by
+  svm_peel_ext_all h
+  exact hg
+
+/-- `parse1` peeling keeps its result equation `hp`. -/
+private example (input : Ptr) (s s' : SvmState)
+    (h : (do let _a ← Input.parse1 input; storeU8 input 0 1 : SolanaM Unit) s = .ok () s') :
+    ∃ a, Input.parse1 input s = .ok a s := by
+  svm_peel_ext_all h
+  exact ⟨_, hp⟩
 
 end SelfTests
 

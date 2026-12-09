@@ -307,7 +307,17 @@ private theorem extended_frame (hPre : sPre.mem = b.sPre.mem)
       List.mem_map_of_mem (List.mem_append_left _ (List.mem_map_of_mem hj)), hLift hn, hx⟩
   exact of_memStackOr hPre hFull hWrites hCover.covers
 
-/-- Every key outside `dirtyKeys b dirty` keeps its `acctOrEmpty` view after the commit. -/
+/-- Every key outside `dirtyKeys b dirty` keeps its `acctOrEmpty` view after the commit.
+
+**`CleanView` vs `CleanAccounts` (read before relying on either).** `CleanView` compares
+`Chain.acctOrEmpty`, where an ABSENT account (`accts key = none`) reads as the empty System
+account. So an absent writable key that `commitTx` materializes as an empty account still
+satisfies `CleanView` even though the underlying map gained a `some` entry; `CleanView` therefore
+needs no `CommitCoverage` (see `lift_data_open`). `CleanAccounts` (`FrameAuto.lean`) is strictly
+stronger: it compares the exact `Chain.accts` map (presence bit included) and is only derivable
+with `CommitCoverage` (absent writable keys must sit in the dirty list; see
+`commit_dirty_and_clean`). Use `CleanView` for value-level reasoning about balances/data and
+`CleanAccounts` whenever account existence matters. -/
 def CleanView (b : TxSlotBundle c metas signers ix progId n) (dirty : List (Fin n))
     (sPost : SvmState) : Prop :=
   ∀ key ∉ dirtyKeys b dirty, (commitTx c metas signers sPost).acctOrEmpty key = c.acctOrEmpty key

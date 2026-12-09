@@ -262,6 +262,13 @@ example {c metas signers ix progId n} {b : TxSlotBundle c metas signers ix progI
     spansDisjoint (b.slotPtr i.val) 8 (b.slotPtr j.val) 8 := by svm_disj
 ```
 
+**C7. Whole-handler stack-boundary framing, step bundling & fast peel (`LeanSVM.Verify.HandlerAuto`; `import LeanSVM.Verify` or `import LeanSVM.Verify.HandlerAuto`).** Namespace `LeanSVM.Verify.HandlerAuto` (imports `PeelFrameAuto`, `TypedStruct`, `MonadPres`, `Cpi`, `Hygiene`):
+- `MemBelowSpOr s s' W` (`MemBelowBoundOr s.stackSp.toNat`): bytes at/above the live `stackSp` outside `W` are unchanged. Step lemmas `{rawStore,store}U{8,16,32,64}_belowSp`, `addU64AtErr_belowSp`, `subU64AtErr_belowSp` (over `subU64At … err`), `pubkeyCopy_belowSp`, `zeroWords_belowSp`, `stackAlloc_belowSp`, `mulDiv64_belowSp`, `cpi_belowSp`, `sysInvokeSignedC_belowSp`, each returning `MemBelowSpOr ∧ s'.stackSp = s.stackSp ∧ s'.slot = s.slot` (the allocators return `s'.stackSp.toNat ≤ s.stackSp.toNat` under a room hypothesis). Every one has a general `_belowBound` form. **Writes into a buffer carved by `stackAlloc` lie below the ORIGINAL `s0.stackSp`, not the intermediate one — prove them with `_belowBound (bound := s0.stackSp.toNat)` and chain with `StepFrame.trans_anchor`.**
+- `StepFrame W s s'` (`mem`, `spLe`, `slotEq`) with `.refl/.trans/.weaken/.trans_anchor/.of_step/.of_pureM/.of_store*/.of_pubkeyCopy/.of_zeroWords/.of_stackAlloc/.of_if/.read_disjoint/.room_mono`; `StackOnlyStep s s'` (`W = ∅`) with `.to_stepFrame/.trans/.preserves_acc`.
+- `svm_peel_fast h` / `svm_peel_fast_step h`: head-constant-dispatched peel (one hash lookup per step, no `first | …` search and no typeclass fallback, so 35+ step handlers stay within default heartbeats). Keeps every guard (`require` condition, `checkExecutable` payload, …) as `hg` and every parser result equation as `hp`; unsupported head ⇒ `svm_peel_fast_step` fails, `svm_peel_fast` stops. Prefer it over `svm_peel_ext_all` for long chains; both now keep `checkExecutable`'s guard.
+- `if_op_dispatch` / `opDispatch_ok`: multi-opcode `if op == k then h_k else …` splitting.
+- Hygiene v3: `auditNamespace` also rejects `omega`-closable tautologies (`∃ x, x % 2 < 2`) and unused proof binders over closed tautologies (`∃ _h : 0 = 0, True`); genuine `∃ _h : P, Q` preconditions stay allowed.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -273,7 +280,7 @@ Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.so
 
 ### 3.5 Module Map & Full API Reference
 
-See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–21 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`, `WireAuto`). Core modules:
+See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–22 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`, `WireAuto`, `HandlerAuto`). Core modules:
 - `LeanSVM.Verify.Memory` — `Pubkey`, SPL Token v1 constants/accessors, `inSpan`/`spansDisjoint`/`memEqRange`/`memEqOutside`, stack discipline.
 - `LeanSVM.Verify.Pure` — `PureM` combinators & instances for all read-only primitives & `Input.parse*`.
 - `LeanSVM.Verify.Specs` — `LawfulMonad SolanaM`, `WP`/`WPMonad`, `_ok_iff`/`_succeeds`, `@[spec]` triples.

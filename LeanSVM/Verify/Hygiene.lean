@@ -42,21 +42,39 @@ private def unfoldProp? (e : Expr) (fuel : Nat) (seen : Std.HashSet Name) :
 private def relates (fv : FVarId) (lhs rhs : Expr) : Bool :=
   lhs != rhs && (containsFVar fv lhs || containsFVar fv rhs)
 
-/-- `∀ fv, atom` is closed by `simp`: the relation is tautological/degenerate in the witness
-    (`x = x`, `0 * x = 0`, `x ≤ x`, ...) and so never actually pins `fv` down. -/
-private def trivialInWitness (fv : FVarId) (atom : Expr) : MetaM Bool := do
-  -- Tightly heartbeat-bounded: a timeout just means "not provably trivial".
+/-- Bounded `omega` fallback for linear-arithmetic goals that `simp` leaves open
+    (`x % 2 < 2`, `x / 2 ≤ x`, ...). Only the negated goal is handed to `omega` — never the
+    ambient hypotheses, which would turn genuine preconditions into "tautology" verdicts. -/
+private def omegaCloses (goalTy : Expr) : MetaM Bool :=
+  withoutModifyingState do
+    let g ← mkFreshExprMVar goalTy
+    let (_, g1) ← g.mvarId!.intros
+    let some g2 ← g1.falseOrByContra | return true
+    g2.withContext do
+      let some decl := (← getLCtx).lastDecl | return false
+      Lean.Elab.Tactic.Omega.omega [decl.toExpr] g2
+      return true
+
+/-- `goalTy` is closed by a tightly bounded `simp` or `omega` (a timeout/failure just means
+    "not provably trivial"). -/
+private def autoCloses (goalTy : Expr) : MetaM Bool := do
   let hb ← IO.getNumHeartbeats
   withTheReader Core.Context
       (fun c => { c with initHeartbeats := hb, maxHeartbeats := 20000 * 1000 }) do
-    tryCatchRuntimeEx
+    let viaSimp ← tryCatchRuntimeEx
       (do
-        let goalTy ← mkForallFVars #[.fvar fv] atom
         let g ← mkFreshExprMVar goalTy
         let ctx ← Simp.mkContext { maxSteps := 2000 } (simpTheorems := #[← getSimpTheorems])
         let (r, _) ← simpTarget g.mvarId! ctx
         return r.isNone)
       (fun _ => return false)
+    if viaSimp then return true
+    tryCatchRuntimeEx (omegaCloses goalTy) (fun _ => return false)
+
+/-- `∀ fv, atom` is closed by `simp` or `omega`: the relation is tautological/degenerate in the
+    witness (`x = x`, `0 * x = 0`, `x ≤ x`, `x % 2 < 2`, ...) and so never pins `fv` down. -/
+private def trivialInWitness (fv : FVarId) (atom : Expr) : MetaM Bool := do
+  autoCloses (← mkForallFVars #[.fvar fv] atom)
 
 /-- Boolean disequality/negation (`x != c`, `!b`, `decide (x ≠ c)`) never constrains a witness. -/
 private def isNegBool (e : Expr) : Bool :=
@@ -164,6 +182,9 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
       if ← isProp dom then
         if dom.isConstOf ``True then
           warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
+        else if !containsFVar fv instBody && !dom.hasFVar && (← autoCloses dom) then
+          -- Unused proof binder whose closed domain is itself a tautology (`0 = 0`, `1 ≠ 0`).
+          warns := warns.push s!"{thmName}: TAUTOLOGICAL proof binder `{n}` (closed domain is trivially true)"
         return warns ++ (← scanExpr thmName dom fuel seen) ++ (← scanExpr thmName instBody fuel seen)
       if !containsFVar fv instBody then
         warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
@@ -485,7 +506,19 @@ private def expectAccepted (label : String) (stx : Syntax) : TermElabM Unit := d
     (← `(∀ (SpanValid : Nat → Nat → Prop) (dataPtr : Nat → Nat) (sz : Nat),
           ∃ mkt : Nat, SpanValid (dataPtr mkt) sz → sz = dataPtr mkt))
   expectRejected "impl then eq" (← `(∀ p : Prop, ∃ x : Nat, p → x = 5))
+  -- H1: arithmetic tautologies that `simp` cannot close but `omega` can
+  expectRejected "x%2<2" (← `(∃ x : Nat, x % 2 < 2))
+  expectRejected "x/2≤x" (← `(∃ x : Nat, x / 2 ≤ x))
+  expectRejected "x=0 ∨ x%2<2" (← `(∃ x : Nat, x = 0 ∨ x % 2 < 2))
+  -- H2: unused proof binder over a closed tautology
+  expectRejected "proof 0=0" (← `(∃ _h : (0 : Nat) = 0, True))
+  expectRejected "proof 1≠0" (← `(∃ _h : (1 : Nat) ≠ 0, True))
+  expectRejected "proof 0=0 body" (← `(∃ _h : (0 : Nat) = 0, (0 : Nat) = 0))
   -- ACCEPTS
+  expectAccepted "x%2=1" (← `(∃ x : Nat, x % 2 = 1))
+  expectAccepted "x%4<2" (← `(∃ x : Nat, x % 4 < 2))
+  expectAccepted "genuine proof binder" (← `(∀ P Q : Prop, ∃ _h : P, Q))
+  expectAccepted "genuine precondition" (← `(∀ n : Nat, ∃ _h : 0 < n, n ≠ 0))
   expectAccepted "bound existential"
     (← `(∀ (f : Nat → Nat → Option Nat) (SpanValid : Nat → Nat → Prop) (input s sz : Nat),
           ∃ mkt, f input s = some mkt ∧ (SpanValid mkt sz → sz = 0)))

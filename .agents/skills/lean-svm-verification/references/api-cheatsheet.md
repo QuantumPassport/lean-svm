@@ -296,3 +296,36 @@ Standalone import (imports `FrameAuto`, `TypedCpi`, `SplTokenSpecs`, `Hygiene`);
 | `inAccMem`, `inAccMem_{sub,hdr_*,data,data_field,slot}`, `stackOnly_preserves_accMem`, `Avoids.{none,span,or,spans₂,spans₃,spans₄,clean_slot}` | CPI stack-buffer & disjoint-span account-memory framing (`CpiBufAuto`). |
 | `accMemUnchanged_outside_writes`, `readU{8,16,32,64}_outside_writes` | Generic read framing across `MemStackOr` + `Avoids` without manual `mem_writeU64_outside_span` chains. |
 | `svm_dirty_sub`, `svm_acc_read`, `svm_wire_commit` | Tactics for dirty-set inclusion, multi-hop account read/header equalities, and full `commitTx` lifting. |
+
+## 22. `HandlerAuto` (`import LeanSVM.Verify.HandlerAuto`; also pulled in by `import LeanSVM.Verify`)
+
+Namespace `LeanSVM.Verify.HandlerAuto` (imports `PeelFrameAuto`, `TypedStruct`, `MonadPres`, `Cpi`, `Hygiene`). Zero program-specific logic.
+
+| Symbol | Purpose |
+|---|---|
+| `MemBelowBoundOr bound s s' W`, `MemBelowSpOr s s' W` (`bound := s.stackSp.toNat`) | `∀ x, ¬ (x.toNat < bound ∨ W x) → s'.mem x = s.mem x`: everything at/above the live `stackSp` outside `W` is unchanged (stronger than `MemStackOr`, bound `STACK_MEM_HI`). |
+| `MemBelowBoundOr.{refl,weaken,mono_bound,trans_same,trans,of_acc,of_stackOnly,of_writesWithin,span_below,span_sub}` | Algebra. `trans` yields bound `max b1 b2` and footprint `W1 ∨ W2`; `of_stackOnly` takes a footprint that is itself `x < bound`. |
+| `MemBelowBoundOr.{read_eq_of_disj,readU8/16/32/64_eq_of_disj,readPubkey_eq_of_disj,readStruct_eq_of_disj}` | Readback of a span at/above the bound and disjoint from `W` (`s'.readU64 p = s.readU64 p`, `c.read s' p = c.read s p`). |
+| `MemBelowSpOr.{refl,weaken,trans,trans_same,trans_anchor,of_acc,of_stackOnly,to_memStackOr,read_eq_of_disj,readU*_eq_of_disj,readPubkey_eq_of_disj,readStruct_eq_of_disj}` | Sp-anchored forms (dot-notation friendly). `trans`/`trans_same` need `s'.stackSp.toNat ≤ s.stackSp.toNat`; `to_memStackOr` needs `s.stackSp.toNat ≤ STACK_MEM_HI.toNat`. |
+| `{rawStore,store}U{8,16,32,64}_belowBound` / `_belowSp` | Primitive steps: `MemBelowBoundOr/SpOr s s' W ∧ s'.stackSp = s.stackSp ∧ s'.slot = s.slot`. Hypothesis `hSub : ∀ x, inSpan p n x → x.toNat < bound ∨ W x` (use `MemBelowBoundOr.span_below` for a buffer below `bound`, `span_sub` for a span inside `W`). **Prove `_belowBound` with `bound := s0.stackSp.toNat` for writes into a buffer allocated after `s0`** (the buffer is below `s0.stackSp` but not below the intermediate state's `stackSp`). |
+| `addU64AtErr_belowBound/_belowSp`, `subU64AtErr_belowBound/_belowSp` (state over `subU64At … errCode`; there is no separate `subU64AtErr` def), `pubkeyCopy_{belowBound,belowSp,slot}`, `zeroWords_{belowBound,belowSp,slot}` | Checked in-place arithmetic, 32-byte copy, word zeroing. |
+| `stackAlloc_belowSp` (`size.toNat + 7 ≤ s.stackSp.toNat` ⇒ `s'.stackSp.toNat ≤ s.stackSp.toNat ∧ MemBelowSpOr s s' (fun _ => False) ∧ …`), `stackAlloc_stackStep`, `stackAlloc_buf` (8-aligned size: `p = s'.stackSp`, `p.toNat + size.toNat = s.stackSp.toNat`), `mulDiv64_belowSp` (needs `8 ≤ s.stackSp.toNat`) | Stack-pointer-moving helpers; room hypotheses prevent `UInt64` underflow. |
+| `cpi_belowBound`, `cpi_belowSp`, `sysInvokeSignedC_belowSp` | Stack-buffer CPI setup (`WritesWithin (inSpan p w) m` + `PreservesStackSp` + `PreservesMeta`); the invoke itself with abstract `W ⊇ {x ≥ STACK_MEM_HI}` and the `preserves_caller_frame` account-above-stack side condition. |
+| `StepFrame W s s'` (`mem : MemBelowSpOr s s' W`, `spLe`, `slotEq`) | One-contract bundle for a step or chain. |
+| `StepFrame.{refl,trans,weaken,trans_anchor,to_memStackOr,room_mono,room_of_spent,of_step,of_pureM,of_rawStoreU8,of_rawStoreU64,of_storeU8,of_storeU16,of_storeU32,of_storeU64,of_addU64AtErr,of_subU64AtErr,of_pubkeyCopy,of_zeroWords,of_stackAlloc,of_mulDiv64,of_sysInvokeSignedC,of_if,of_cond,read_disjoint,readU64_disjoint}` | Constructors/composition. `trans_anchor` frames the 2nd step against the FIRST state's `stackSp` (alloc-then-store). `room_mono` needs `need ≤ s'.stackSp.toNat`; `room_of_spent` uses `StackStep`. `of_if`/`of_cond` need both branches to give `StepFrame W`. |
+| `StackOnlyStep s s'` (`frame : StepFrame (fun _ => False) s s'`), `.{to_stepFrame,of_stepFrame,to_stepFrameW,refl,trans,preserves_above,preserves_acc,to_memStackOr}` | `W = ∅` steps: all memory at/above the old `stackSp` (hence all account memory, given `stackSp ≤ STACK_MEM_HI`) is preserved. |
+| `svm_peel_fast_step h`, `svm_peel_fast h` (= `repeat svm_peel_fast_step h`), `peelFastTable`, `PeelKind` | Head-dispatched peel: one hash-table lookup on the head constant of the leading `>>=` action, **no `first | …` backtracking, no typeclass-search fallback**; unknown head makes `svm_peel_fast_step` fail loudly (`svm_peel_fast` stops there). Keeps every guard as `hg` (`require` condition, `checkExecutable`/`checkSigner`/`checkOwned`/… payload) and every parser result equation as `hp`. Heads: `SolanaM.require/pure`, `Pure.pure`, `loadU*`, `rawLoadU*`, `AccountView.{dataLen,isSigner,isWritable,isExecutable,lamports,nextCursor}`, `pubkeyEq`, `pubkeyIsZero`, `requireKey{Eq,Ne}`, `check{Signer,Writable,Owned,Executable,SystemProg,TokenProg}`, `checked{Add,Sub,Mul}64`, `Math.mulDiv64` (split, new state `s1`), `parseIxOnly`, `parseStrict1..8`, `parse0..9`, `unpack1..8`, `log64`, `sysLogComputeUnits`. |
+| `bind_{solanaPure,purePure,isExecutable,lamports,checkedMul64,sysLogComputeUnits,log64}_ok` | Peel lemmas behind the table. |
+| `if_op_dispatch`, `if_op_dispatch_pos`, `if_op_dispatch_neg`, `opDispatch`, `opDispatch_nil`, `opDispatch_cons`, `opDispatch_ok` | Multi-opcode `if op == k then h_k else …` splitting for any `[BEq ι] [LawfulBEq ι]` opcode type; `opDispatch` is the data form of an arm table. |
+
+Related fixes: `PeelFrameAuto.bind_checkExecutable_ok` and the `svm_peel_ext_all` `checkExecutable` arm now keep the guard (`hg : s.readU8 (acc + ABI.accIsExecutableOffset) ≠ 0`); parse/unpack arms keep `hp`. `Hygiene` rejects arithmetic tautologies closed by a bounded `omega` (`∃ x, x % 2 < 2`) and unused proof binders over closed tautologies (`∃ _h : 0 = 0, True`). `WireAuto.CleanView` is `acctOrEmpty`-level; `CleanAccounts` is exact `accts` equality and needs `CommitCoverage`.
+
+```lean
+import LeanSVM.Verify.HandlerAuto
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.HandlerAuto
+example (acc : AccountView) (s s' : SvmState)
+    (h : (do checkExecutable acc 7; storeU8 acc 0 1 : SolanaM Unit) s = .ok () s') :
+    s.readU8 (acc + ABI.accIsExecutableOffset) ≠ 0 := by
+  svm_peel_fast h
+  exact hg
+```
