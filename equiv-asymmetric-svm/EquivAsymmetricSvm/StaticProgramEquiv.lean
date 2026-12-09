@@ -2507,6 +2507,157 @@ theorem solanaProg_static_elf_refines_svm_exit_noSpills
       s0.toMeta 0 (fun _ => False) (List.mem_cons_self ..) (fun _ hF => hF) ⟨by decide, Or.inr (by decide)⟩)
     hPc0 hFr0 hR1 hR10 hRo0 hMem0 hRefM0 hWf0 hRun
 
+
+/-! ### Syscall-Restricted Static Refinement
+
+`SyscallHandlerRefinesStatic.hash_eq` demands that EVERY symbol the IR syscall semantics can
+execute is a registered syscall of the loaded `Svm.Program`. `solanaSyscallSem` also models
+`sol_blake3`, which the pinned `asymmetric-research/lean-svm` registry (`Svm.registeredSyscalls`)
+never registers, so `hash_eq` cannot hold for `solanaSyscallSem` itself. A compiled program only
+ever executes the symbols of its own `.syscall` statements, so we restrict the IR semantics to an
+allowed symbol set and prove that restriction is invisible to every program whose syscalls are
+all allowed (`evalIRProg_restrict_eq`). -/
+
+/-- Restrict an IR syscall semantics to the symbols accepted by `allowed` (all others trap). -/
+def _root_.LeanSVM.Compiler.ProgramRefinement.IRSyscallSem.restrict {σ : Type}
+    (sys : IRSyscallSem σ) (allowed : String → Bool) : IRSyscallSem σ :=
+  { call := fun sym args mem env => if allowed sym then sys.call sym args mem env else none }
+
+/-- Every `.syscall` statement of `f` names a symbol accepted by `allowed`. -/
+def funcSyscallsAllowed (allowed : String → Bool) (f : Func) : Bool :=
+  f.blocks.toList.all fun blk => blk.stmts.toList.all fun s =>
+    match s with
+    | .syscall _ sym _ => allowed sym
+    | _ => true
+
+/-- Every `.syscall` statement of every function of `prog` names a symbol accepted by `allowed`. -/
+def progSyscallsAllowed (allowed : String → Bool) (prog : Program) : Bool :=
+  (prog.entry :: prog.helpers.toList).all (funcSyscallsAllowed allowed)
+
+theorem evalIRProgBlocks_restrict_eq {σ : Type} (prog : Program) (sys : IRSyscallSem σ)
+    (allowed : String → Bool) (hProg : progSyscallsAllowed allowed prog = true) :
+    ∀ (fuel : Nat) (f : Func) (bid : BlockId) (irst : IRState) (env : σ),
+      f ∈ prog.entry :: prog.helpers.toList →
+      evalIRProgBlocks prog (sys.restrict allowed) f fuel bid irst env =
+        evalIRProgBlocks prog sys f fuel bid irst env := by
+  intro fuel
+  induction fuel with
+  | zero => intro f bid irst env _; simp [evalIRProgBlocks]
+  | succ fuel ih =>
+    intro f bid irst env hf
+    have hStmts : ∀ (stmts : List Stmt) (irst : IRState) (env : σ),
+        (stmts.all fun s => match s with | .syscall _ sym _ => allowed sym | _ => true) = true →
+        evalIRProgBlocks.evalIRProgStmts prog (sys.restrict allowed) fuel stmts irst env =
+          evalIRProgBlocks.evalIRProgStmts prog sys fuel stmts irst env := by
+      intro stmts
+      induction stmts with
+      | nil => intro irst env _; simp [evalIRProgBlocks.evalIRProgStmts]
+      | cons s rest ihS =>
+        intro irst env hAll
+        simp only [List.all_cons, Bool.and_eq_true] at hAll
+        rcases hAll with ⟨hS, hRest⟩
+        cases s with
+        | syscall dst? sym args =>
+          simp only at hS
+          simp only [evalIRProgBlocks.evalIRProgStmts, IRSyscallSem.restrict, hS, ↓reduceIte]
+          split <;> first | rfl | exact ihS _ _ hRest
+        | call dst? fnLabel args =>
+          simp only [evalIRProgBlocks.evalIRProgStmts]
+          split
+          · rfl
+          · rename_i hf' hFind
+            have hMem : hf' ∈ prog.entry :: prog.helpers.toList :=
+              List.mem_cons_of_mem _ (List.mem_of_find?_eq_some hFind)
+            split
+            · rw [ih hf' 0 _ env hMem]
+              split <;> first | rfl | exact ihS _ _ hRest
+            · rfl
+        | _ =>
+          simp only [evalIRProgBlocks.evalIRProgStmts]
+          split <;> first | rfl | exact ihS _ _ hRest
+    have hFuncOk : funcSyscallsAllowed allowed f = true := List.all_eq_true.mp hProg f hf
+    simp only [evalIRProgBlocks]
+    split
+    · rfl
+    · rename_i blk hBlk
+      have hBlkMem : blk ∈ f.blocks.toList := List.mem_of_find?_eq_some hBlk
+      rw [hStmts _ _ _ (List.all_eq_true.mp hFuncOk blk hBlkMem)]
+      split
+      · rfl
+      · split
+        · rfl
+        · rfl
+        · split
+          · rfl
+          · split
+            · exact ih f _ _ _ hf
+            · rfl
+
+theorem evalIRProg_restrict_eq {σ : Type} (prog : Program) (sys : IRSyscallSem σ)
+    (allowed : String → Bool) (hProg : progSyscallsAllowed allowed prog = true)
+    (fuel : Nat) (inputPtr : UInt64) (mem : UInt64 → UInt8) (stackPtr rodataBase : UInt64)
+    (env : σ) :
+    evalIRProg prog (sys.restrict allowed) fuel inputPtr mem stackPtr rodataBase env =
+      evalIRProg prog sys fuel inputPtr mem stackPtr rodataBase env :=
+  evalIRProgBlocks_restrict_eq prog sys allowed hProg fuel prog.entry 0 _ env
+    (List.mem_cons_self ..)
+
+/-- `solanaProg_static_elf_refines_svm_exit_noSpills` against the syscall semantics restricted to
+    `allowed` (e.g. the syscalls registered in the loaded `Svm.Program`): sound whenever every
+    `.syscall` of the compiled program names an allowed symbol (`progSyscallsAllowed`). -/
+theorem solanaProg_static_elf_refines_svm_exit_noSpills_restrict
+    (allowed : String → Bool)
+    (p : Svm.Program) (h : Svm.SyscallHandler SvmMeta) (sp : SolanaProg)
+    (entryCert : FuncCert) (helperCerts : List FuncCert)
+    (funcEntryPc : String → Nat) (funcBlockPc : String → BlockId → Nat)
+    (funcBounds : String → Nat × Nat)
+    (evalFuel : Nat) (inputPtr rootSp rodataBase : UInt64)
+    (s0 s1 : SvmState) (rv : UInt64)
+    (mst0 : MachState) (m0 : Svm.Machine) (cu0 : Nat)
+    (sFinal : Svm.VmState) (envFinal : SvmMeta)
+    (hSpWf : sp.wf = true)
+    (hAllowed : progSyscallsAllowed allowed (compileSolanaProg sp) = true)
+    (hSysRef : SyscallHandlerRefinesStatic p h (solanaSyscallSem.restrict allowed))
+    (hValProg : validateProgramRefinement (compileSolanaProg sp) entryCert helperCerts = true)
+    (hLoadedProg : ProgramBytesLoaded p rodataBase (compileSolanaProg sp) entryCert helperCerts
+      funcEntryPc funcBlockPc)
+    (hBoundsEntry : funcBounds (compileSolanaProg sp).entry.labelPrefix =
+      (alignedBaseStack (compileSolanaProg sp).entry.stackAllocBytes, entryCert.alloc.totalStackBytes))
+    (hBoundsHelpers : ∀ hc hf, (hc, hf) ∈ List.zip helperCerts (compileSolanaProg sp).helpers.toList →
+      funcBounds hf.labelPrefix = (alignedBaseStack hf.stackAllocBytes, hc.alloc.totalStackBytes))
+    (hNoSpill : NoSpillsProg (compileSolanaProg sp) funcBounds)
+    (hLeafHelpers : ∀ hf ∈ (compileSolanaProg sp).helpers.toList, funcCallFree hf = true)
+    (hSolanaEval : evalSolanaProg sp evalFuel inputPtr s0 = some (rv, s1))
+    (hPc0 : m0.pc = p.entryPc)
+    (hFr0 : m0.frames = [])
+    (hR1 : mst0.regs Reg.r1 = inputPtr)
+    (hR10 : mst0.regs Reg.r10 = rootSp)
+    (hRo0 : mst0.rodataBase = rodataBase)
+    (hMem0 : mst0.mem = s0.mem)
+    (hRefM0 : MachRefinesSvm p mst0 m0)
+    (hWf0 : WellFormedSvmMem p.memCfg m0.mem)
+    (hRun : Svm.run p h { toMachine := m0, cu := cu0 } s0.toMeta = .exit sFinal envFinal) :
+    envFinal = s1.toMeta ∧
+    sFinal.toMachine.getReg ⟨0, by decide⟩ = rv ∧
+    ∃ mst' : MachState,
+      MachRefinesSvm p mst' sFinal.toMachine ∧
+      WellFormedSvmMem p.memCfg sFinal.toMachine.mem ∧
+      MemAgreeOutside (anyStackFrame rootSp) s1.mem mst'.mem := by
+  rcases compileSolanaProg_refines_evalIRProg sp evalFuel inputPtr rootSp rodataBase s0 s1 rv
+      hSpWf hSolanaEval with ⟨irFuel, hIrEval⟩
+  rw [← evalIRProg_restrict_eq _ _ allowed hAllowed] at hIrEval
+  exact evalIRProg_refines_svm_exit_static p h (compileSolanaProg sp) (solanaSyscallSem.restrict allowed)
+    entryCert helperCerts funcEntryPc funcBlockPc funcBounds irFuel inputPtr rootSp rodataBase
+    s0.mem s1.mem s0.toMeta s1.toMeta rv mst0 m0 cu0 sFinal envFinal
+    hSysRef hValProg hLoadedProg hBoundsEntry hBoundsHelpers
+    (compileSolanaProg_entry_one_param sp hSpWf)
+    hIrEval
+    (traceSpillSafe_of_noSpills_leafHelpers (compileSolanaProg sp) (solanaSyscallSem.restrict allowed)
+      funcBounds hNoSpill hLeafHelpers irFuel (compileSolanaProg sp).entry 0
+      (initFuncIRState (compileSolanaProg sp).entry [inputPtr] s0.mem rootSp rodataBase)
+      s0.toMeta 0 (fun _ => False) (List.mem_cons_self ..) (fun _ hF => hF) ⟨by decide, Or.inr (by decide)⟩)
+    hPc0 hFr0 hMem0 hR1 hR10 hRo0 hRefM0 hWf0 hRun
+
 /-- **HEADLINE STATIC-ELF `CompiledProgramRefines` BUILDER (`solanaProg_static_elf_builds_compiled_program_refines`)**:
     Constructs `CompiledProgramRefines p h Abs specStep` directly from a compiled `SolanaProg`
     using ONLY static decidable checks (`sp.wf`, `Svm.verify`, `validateProgramRefinement`,

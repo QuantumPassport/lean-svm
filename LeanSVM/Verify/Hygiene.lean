@@ -2,8 +2,12 @@
   LeanSVM.Verify.Hygiene
   Generic Lean 4 `MetaM` Statement-Hygiene, Axiom, & Witness-Structure Linkage Checker:
     1. `auditNamespace`: scans every theorem in a target namespace prefix and flags any
-       existential binder `∃ x : T, body` where `x` is unused or lacks a binding constraint,
-       AND verifies strictly standard axioms `[propext, Classical.choice, Quot.sound]`.
+       existential binder `∃ x : T, body` where `x` is unused or lacks a binding constraint
+       (walking `∧`/`∨`/`↔`/Prop-`=`/Prop-`HEq`/`ite`/`dite`/`¬`), any vacuous statement (a `False`
+       or closed refutable antecedent, a `True` conclusion, or a conclusion repeating one of its
+       own hypotheses, `P → P`), and any proof existential `∃ h : P, Q` whose closed domain and
+       body are both trivially true (v4), AND verifies strictly standard axioms
+       `[propext, Classical.choice, Quot.sound]`.
     2. `checkRecordLinkage` / `auditRecordLinkage` / `auditRecordLinkageMulti`:
        inspects a witness-record structure `S` and one or more validator predicates/theorems,
        verifying that EVERY non-exempt field of `S` is actually projected/referenced
@@ -107,6 +111,8 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
     if isNegBool lhs && rhs.isConstOf ``Bool.true then return false
     if isNegBool rhs && lhs.isConstOf ``Bool.true then return false
     return relates fv lhs rhs && !(← trivialInWitness fv e)
+  | .app (.app (.app (.app (.const ``HEq _) _) lhs) _) rhs =>
+    return relates fv lhs rhs && !(← trivialInWitness fv e)
   | .app (.app (.app (.app (.app (.const ``Membership.mem _) _) _) _) collection) member =>
     return relates fv collection member && !(← trivialInWitness fv e)
   | .app (.app (.const ``Iff _) lhs) rhs =>
@@ -164,6 +170,10 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
     if ty.isProp then
       return (← scanExpr thmName lhs fuel seen) ++ (← scanExpr thmName rhs fuel seen)
     else return #[]
+  | .app (.app (.app (.app (.const ``HEq _) tyL) lhs) tyR) rhs =>
+    if tyL.isProp && tyR.isProp then
+      return (← scanExpr thmName lhs fuel seen) ++ (← scanExpr thmName rhs fuel seen)
+    else return #[]
   | .app (.app (.app (.app (.app (.const ``ite _) _) _) _) t) f =>
     return (← scanExpr thmName t fuel seen) ++ (← scanExpr thmName f fuel seen)
   | .app (.app (.app (.app (.app (.const ``dite _) _) c) _) t) f =>
@@ -182,9 +192,14 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
       if ← isProp dom then
         if dom.isConstOf ``True then
           warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
-        else if !containsFVar fv instBody && !dom.hasFVar && (← autoCloses dom) then
-          -- Unused proof binder whose closed domain is itself a tautology (`0 = 0`, `1 ≠ 0`).
-          warns := warns.push s!"{thmName}: TAUTOLOGICAL proof binder `{n}` (closed domain is trivially true)"
+        else if !dom.hasFVar && !dom.hasMVar && (← autoCloses dom) then
+          if !containsFVar fv instBody then
+            -- Unused proof binder whose closed domain is itself a tautology (`0 = 0`, `1 ≠ 0`).
+            warns := warns.push s!"{thmName}: TAUTOLOGICAL proof binder `{n}` (closed domain is trivially true)"
+          else if ← autoCloses (← mkForallFVars #[fvar] instBody) then
+            -- `∃ h : 0 = 0, h = h`: the closed domain AND the body are trivially true (v4).
+            warns := warns.push
+              s!"{thmName}: TAUTOLOGICAL proof existential `{n}` (closed domain and body are trivially true)"
         return warns ++ (← scanExpr thmName dom fuel seen) ++ (← scanExpr thmName instBody fuel seen)
       if !containsFVar fv instBody then
         warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
@@ -198,6 +213,38 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
       scanExpr thmName body (fuel - 1) seen
     else
       return #[]
+
+/-- Statement-level vacuity (v4): walk the leading `∀`/`→` telescope of a theorem statement and
+    flag (1) a `False` antecedent, (2) a closed antecedent refutable by `simp`/`omega` (unless the
+    statement is a negation, i.e. concludes `False`), (3) a `True` conclusion, and (4) a
+    conclusion syntactically repeating one of its own Prop hypotheses (`P → P`). -/
+private partial def vacuityIssues (thmName : Name) (e : Expr) : MetaM (Array String) := do
+  let rec go (e : Expr) (hyps : Array Expr) : MetaM (Array String) := do
+    match e with
+    | .mdata _ b => go b hyps
+    | .forallE n dom body bi =>
+      withLocalDecl n bi dom fun x => do
+        let isPropDom ← isProp dom
+        go (body.instantiate1 x) (if isPropDom then hyps.push dom else hyps)
+    | concl =>
+      let mut warns : Array String := #[]
+      let concludesFalse := concl.consumeMData.isConstOf ``False
+      for h in hyps do
+        if h.consumeMData.isConstOf ``False then
+          warns := warns.push s!"{thmName}: VACUOUS statement (`False` antecedent)"
+        else if !concludesFalse && !h.hasFVar && !h.hasMVar &&
+            (← autoCloses (mkApp (.const ``Not []) h)) then
+          warns := warns.push s!"{thmName}: VACUOUS statement (closed antecedent `{h}` is refutable)"
+      if concl.consumeMData.isConstOf ``True then
+        warns := warns.push s!"{thmName}: TRIVIAL statement (conclusion is `True`)"
+      else if hyps.any (·.consumeMData == concl.consumeMData) then
+        warns := warns.push s!"{thmName}: TAUTOLOGICAL statement (conclusion repeats a hypothesis, `P → P`)"
+      return warns
+  go e #[]
+
+/-- Full v4 statement scan: statement-level vacuity plus existential hygiene (`scanExpr`). -/
+private def scanStatement (thmName : Name) (e : Expr) : MetaM (Array String) := do
+  return (← vacuityIssues thmName e) ++ (← scanExpr thmName e)
 
 /-- Audit every `thmInfo` constant (public AND private) whose user name starts with `nsPrefix`
     for vacuous/unused existentials AND non-standard axioms (outside `[propext, Classical.choice, Quot.sound]`).
@@ -218,7 +265,7 @@ def auditNamespace (nsPrefix : String) (allowEmpty : Bool := false) : MetaM Unit
         -- Fresh heartbeat budget per theorem: the audit is cumulative over thousands of theorems.
         let hb ← IO.getNumHeartbeats
         let w ← withTheReader Core.Context (fun c => { c with initHeartbeats := hb })
-          (scanExpr userName val.type)
+          (scanStatement userName val.type)
         issues := issues ++ w
   if checked == 0 && !allowEmpty then
     throwError s!"Statement hygiene audit: 0 theorems matched prefix `{nsPrefix}` (stale/empty namespace? pass allowEmpty := true to silence)."
@@ -483,7 +530,7 @@ open Lean Elab Command Term
 private def scanStx (stx : Syntax) : TermElabM (Array String) := do
   let e ← elabTerm stx (some (mkSort Level.zero))
   synthesizeSyntheticMVarsNoPostponing
-  scanExpr `hygieneTest (← instantiateMVars e)
+  scanStatement `hygieneTest (← instantiateMVars e)
 
 private def expectRejected (label : String) (stx : Syntax) : TermElabM Unit := do
   if (← scanStx stx).isEmpty then throwError "Hygiene REGRESSION: `{label}` was accepted but is vacuous"
@@ -514,7 +561,22 @@ private def expectAccepted (label : String) (stx : Syntax) : TermElabM Unit := d
   expectRejected "proof 0=0" (← `(∃ _h : (0 : Nat) = 0, True))
   expectRejected "proof 1≠0" (← `(∃ _h : (1 : Nat) ≠ 0, True))
   expectRejected "proof 0=0 body" (← `(∃ _h : (0 : Nat) = 0, (0 : Nat) = 0))
+  -- v4 (Grok R19 + lean-svm#48): vacuous statements, trivial proof existentials, `HEq`
+  expectRejected "False antecedent" (← `(False → (1 : Nat) = 2))
+  expectRejected "closed refutable antecedent" (← `((1 : Nat) = 0 → (5 : Nat) = 6))
+  expectRejected "True conclusion" (← `(∀ _h : True, True))
+  expectRejected "P → P" (← `(∀ P : Prop, P → P))
+  expectRejected "dependent P → P" (← `(∀ (f : Nat → Nat) (n : Nat), f n = 3 → f n = 3))
+  expectRejected "proof ∃ h : 0=0, h=h" (← `(∃ h : (0 : Nat) = 0, h = h))
+  expectRejected "HEq x x" (← `(∃ x : Nat, HEq x x))
+  expectRejected "∃ inside Prop HEq" (← `(HEq (∃ _x : Nat, True) True))
   -- ACCEPTS
+  expectAccepted "open antecedent" (← `(∀ n : Nat, n = 0 → n + 1 = 1))
+  expectAccepted "negation" (← `(¬ ((1 : Nat) = 0)))
+  expectAccepted "negation as implication" (← `((1 : Nat) = 0 → False))
+  expectAccepted "conjunction intro" (← `(∀ P Q : Prop, P → Q → P ∧ Q))
+  expectAccepted "HEq pin" (← `(∀ y : Nat, ∃ x : Nat, HEq x y))
+  expectAccepted "proof ∃ with genuine body" (← `(∀ f : (0 : Nat) < 1 → Nat, ∃ h : (0 : Nat) < 1, f h = 5))
   expectAccepted "x%2=1" (← `(∃ x : Nat, x % 2 = 1))
   expectAccepted "x%4<2" (← `(∃ x : Nat, x % 4 < 2))
   expectAccepted "genuine proof binder" (← `(∀ P Q : Prop, ∃ _h : P, Q))

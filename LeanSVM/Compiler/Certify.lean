@@ -47,10 +47,12 @@ structure CertifiedCompileResult extends CompileResult where
   helperCerts      : List FuncCert
   prePeepholeInsns : Array SBPF.Insn
   prePeepholeElf   : ByteArray
-  lowerValid       : Bool := true
-  optValid         : Bool := true
+  /-- Fail-closed defaults: a result is only ever marked valid by `compileEntrypointCertified`
+      after the corresponding checker actually returned `true`. -/
+  lowerValid       : Bool := false
+  optValid         : Bool := false
   optStepsCount    : Nat  := 0
-  refinementValid  : Bool := true
+  refinementValid  : Bool := false
 
 private def elfReadLE (bytes : ByteArray) (offset count : Nat) : Nat :=
   (List.range count).foldl
@@ -123,7 +125,8 @@ private def firstFailingStepDiag (funcName : String) (trace : List (OptStep × O
     1. `OptimizeProofs.certifyLoweredProg = true` (post-lowering IR/ABI well-formedness)
     2. `OptimizeProofs.validateOptProgram = true` (whole-program SSA optimizer soundness)
     3. `ProgramRefinement.validateProgramRefinement = true` (RegAlloc + CodeGen soundness)
-    4. ELF header, loadable segment, and text-section roundtrip before returning the artifact. -/
+    4. ELF header, loadable segment, and `.text` check against an independent re-assembly of the
+       certified instruction stream (`SBPF.assemble`, not `emitElf`'s own output) before returning. -/
 def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : CompileOptions := {}) :
     Except String CertifiedCompileResult := do
   -- Stage 1: LCNF Mono → SbfIR
@@ -183,16 +186,20 @@ def compileEntrypointCertified (env : Environment) (entryName : Name) (opts : Co
   validateSbpfProgram entryName.toString allInsns optProg.rodata.size
   let helperCount := optProg.helpers.size
   let asmDump := if opts.dumpAsm then SBPF.formatProgram allInsns else ""
-  let (elfBytes, assembled) ← SBPF.emitElf allInsns optProg.rodata
-  (verifyCertifiedElfBytes elfBytes assembled.bytes optProg.rodata).mapError
+  let (elfBytes, _) ← SBPF.emitElf allInsns optProg.rodata
+  -- Re-assemble the certified instruction stream independently of `emitElf` (whose own
+  -- `AssembledText` is NOT trusted) and check the ELF's executable segment and `.text` section
+  -- byte-for-byte against it (rodata lives at VA `0x8` when present, see `SBPF.emitElf`).
+  let text ← SBPF.assemble allInsns (if optProg.rodata.size > 0 then 8 else 0) optProg.rodata.size
+  (verifyCertifiedElfBytes elfBytes text.bytes optProg.rodata).mapError
     fun err => s!"[lean-svm] ELF verification failed for {entryName}: {err}"
 
   return {
     entryName        := entryName.toString
     elfBytes         := elfBytes
     insns            := allInsns
-    insnCount        := assembled.insnCount
-    textBytes        := assembled.bytes.size
+    insnCount        := text.insnCount
+    textBytes        := text.bytes.size
     rodataBytes      := optProg.rodata.size
     stackBytes       := maxStack
     spillCount       := totalSpills
@@ -354,13 +361,16 @@ theorem compileEntrypointCertified_certifies_all
                     | error _ => rw [hElf] at h; cases h
                     | ok elfPair =>
                       rw [hElf] at h; dsimp only at h
-                      cases hCheck : verifyCertifiedElfBytes elfPair.1 elfPair.2.bytes
-                          (OptimizeProofs.optimizeProgramWithCert prog).1.rodata with
-                      | error _ => simp [hCheck, Except.mapError] at h
-                      | ok _ =>
-                        rw [hCheck] at h
-                        cases h
-                        exact ⟨hLC, hOC, hRef,
-                          OptimizeProofs.validateOptProgram_solana_sound prog _ _ hOC⟩
+                      split at h
+                      · cases h
+                      · rename_i text _
+                        cases hCheck : verifyCertifiedElfBytes elfPair.1 text.bytes
+                            (OptimizeProofs.optimizeProgramWithCert prog).1.rodata with
+                        | error _ => simp [hCheck, Except.mapError] at h
+                        | ok _ =>
+                          rw [hCheck] at h
+                          cases h
+                          exact ⟨hLC, hOC, hRef,
+                            OptimizeProofs.validateOptProgram_solana_sound prog _ _ hOC⟩
 
 end LeanSVM.Compiler.Proofs

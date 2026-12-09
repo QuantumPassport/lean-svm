@@ -8,8 +8,11 @@
     `LeanSVM.Compiler.Proofs`): tiny, pure, total boolean checkers that independently certify:
     1. CFG integrity: unique block IDs, block 0 present, every edge target exists with exact
        block-parameter arity, every `.call` target exists in `Program.helpers`.
-    2. ISA / verifier safety: every shift immediate is in `[0, 63]` / `[0, 31]`; no `sub64`/`sub32`
-       immediate uses `Int32.minValue` (guaranteeing sBPF v3 safety).
+    2. ISA / verifier safety: every shift immediate is in `[0, 63]` / `[0, 31]` and every
+       `div`/`mod` immediate is non-zero (`stmtImmWellFormed`). `sub64`/`sub32` immediates,
+       including `Int32.minValue`, are deliberately NOT restricted here: `CodeGen` lowers every
+       one of them to `ADD_IMM` (`-2^31` as two `add64 2^30`), and `checkSbpfInsn` rejects any
+       emitted `SUB_IMM` (`sbpfAluImmLegal`), guaranteeing sBPF v3 safety.
     3. Register & stack well-formedness: every allocated reg is in `r1..r9` (never `r0` or `r10`),
        every spill slot is 8-byte aligned, strictly disjoint from user `stackAllocBytes`, and within
        the 4096-byte sBPF stack frame (`totalStackBytes ≤ 4096`).
