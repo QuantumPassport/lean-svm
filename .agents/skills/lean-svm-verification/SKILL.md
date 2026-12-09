@@ -285,6 +285,12 @@ example {c metas signers ix progId n} {b : TxSlotBundle c metas signers ix progI
 - `svm_symexec h [n] [using [rule | def]] [with hF hS]` / `svm_symexec_step h` (`+split` for undecided branches): O(1) hash-table `TacticM` engine stepping `SolanaM` hypotheses forward, preserving every guard, naming intermediate states `s₁, s₂, …`, and accumulating `hframe : SymFrame …` + `hstack : StackStep …` at ~1/4 default heartbeats on 25-step handlers.
 - `svm_frame_close`: BFS transitive frame-chainer over local `SymFrame`, `MemStackOr`, `MemBelowSpOr`/`BoundOr`, `memEqOutside`, `AccMemUnchanged`, `HdrEq`, and exact state equations — closes N-step read preservation, read-after-write, `svm_struct`/codec reads, `accKey`/`accOwner`, and frame inclusion in one line.
 
+**C11. Constructive Solana execution and Agave traces.** Use `svm_fwd_run` to construct a successful
+handler run from input facts and `svm_constructive_tx` for the committed transaction or trace.
+Register program-specific success theorems with `@[svm_fwd_rule]`. The classic SPL Token
+`TransferChecked` rules supply exact balances and an account-memory frame for either signer mode.
+See [§28. ConstructiveAuto](references/constructive-auto.md) for checked examples.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

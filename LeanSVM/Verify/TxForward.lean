@@ -1,3 +1,4 @@
+import LeanSVM.Verify.ForwardRules
 import LeanSVM.Verify.TxBuilderAuto
 import LeanSVM.Verify.WireAuto
 import LeanSVM.Verify.PeelFrameAuto
@@ -879,95 +880,32 @@ private theorem diteFalse {α : Type} {W : Ptr → Prop} {s t : SvmState} {r : �
     TxExecState W (@dite _ c d m n) s r t := by
   rwa [dite_eq_right hc]
 
-private def forwardRules : Std.HashMap Name Name := .ofList [
-  (``Pure.pure, ``fwd_pure),
-  (``SolanaM.pure, ``fwd_pure),
-  (``SolanaM.require, ``fwd_require),
-  (``Input.parseIxOnly, ``fwd_parseIxOnly),
-  (``AccountView.nextCursor, ``fwd_nextCursor),
-  (``Input.parse1, ``fwd_parse1),
-  (``Input.parseStrict1, ``fwd_parseStrict1),
-  (``unpack1, ``fwd_unpack1),
-  (``Input.parse2, ``fwd_parse2),
-  (``Input.parseStrict2, ``fwd_parseStrict2),
-  (``unpack2, ``fwd_unpack2),
-  (``Input.parse3, ``fwd_parse3),
-  (``Input.parseStrict3, ``fwd_parseStrict3),
-  (``unpack3, ``fwd_unpack3),
-  (``Input.parse4, ``fwd_parse4),
-  (``Input.parseStrict4, ``fwd_parseStrict4),
-  (``unpack4, ``fwd_unpack4),
-  (``Input.parse5, ``fwd_parse5),
-  (``Input.parseStrict5, ``fwd_parseStrict5),
-  (``unpack5, ``fwd_unpack5),
-  (``Input.parse6, ``fwd_parse6),
-  (``Input.parseStrict6, ``fwd_parseStrict6),
-  (``unpack6, ``fwd_unpack6),
-  (``Input.parse7, ``fwd_parse7),
-  (``Input.parseStrict7, ``fwd_parseStrict7),
-  (``unpack7, ``fwd_unpack7),
-  (``Input.parse8, ``fwd_parse8),
-  (``Input.parseStrict8, ``fwd_parseStrict8),
-  (``unpack8, ``fwd_unpack8),
-  (``rawLoadU8, ``fwd_rawLoadU8),
-  (``loadU8, ``fwd_loadU8),
-  (``rawStoreU8, ``fwd_rawStoreU8),
-  (``storeU8, ``fwd_storeU8),
-  (``ixReadU8, ``fwd_readIxU8),
-  (``readIxU8, ``legacyIxU8),
-  (``readIxU64, ``legacyIxU64),
-  (``loadPubkeyAt, ``fwd_loadPubkeyAt),
-  (``storePubkeyAt, ``fwd_storePubkeyAt),
-  (``rawLoadU16, ``fwd_rawLoadU16),
-  (``loadU16, ``fwd_loadU16),
-  (``rawStoreU16, ``fwd_rawStoreU16),
-  (``storeU16, ``fwd_storeU16),
-  (``ixReadU16, ``fwd_readIxU16),
-  (``rawLoadU32, ``fwd_rawLoadU32),
-  (``loadU32, ``fwd_loadU32),
-  (``rawStoreU32, ``fwd_rawStoreU32),
-  (``storeU32, ``fwd_storeU32),
-  (``ixReadU32, ``fwd_readIxU32),
-  (``rawLoadU64, ``fwd_rawLoadU64),
-  (``loadU64, ``fwd_loadU64),
-  (``rawStoreU64, ``fwd_rawStoreU64),
-  (``storeU64, ``fwd_storeU64),
-  (``ixReadU64, ``fwd_readIxU64),
-  (``AccountView.dataLen, ``fwd_dataLen),
-  (``AccountView.isSigner, ``fwd_isSigner),
-  (``AccountView.isWritable, ``fwd_isWritable),
-  (``AccountView.isExecutable, ``fwd_isExecutable),
-  (``AccountView.lamports, ``fwd_lamports),
-  (``checkSigner, ``fwd_checkSigner),
-  (``checkWritable, ``fwd_checkWritable),
-  (``checkExecutable, ``fwd_checkExecutable),
-  (``checkOwned, ``fwd_checkOwned),
-  (``checkMagic, ``fwd_checkMagic),
-  (``pubkeyEq, ``fwd_pubkeyEq),
-  (``pubkeyIsZero, ``fwd_pubkeyIsZero),
-  (``requireKeyEq, ``fwd_requireKeyEq),
-  (``requireKeyNe, ``fwd_requireKeyNe),
-  (``checkedAdd64, ``fwd_checkedAdd64),
-  (``checkedSub64, ``fwd_checkedSub64),
-  (``checkedMul64, ``fwd_checkedMul64),
-  (``addU64AtErr, ``fwd_addU64AtErr),
-  (``addU64At, ``addU64AtRule),
-  (``pubkeyCopy, ``fwd_pubkeyCopy),
-  (``stackAlloc, ``fwd_stackAlloc),
-  (``log64, ``fwd_log64),
-  (``sysLogComputeUnits, ``fwd_sysLogComputeUnits),
-  (``getClock, ``fwd_getClock),
-  (``getClockSlot, ``fwd_getClockSlot),
-  (``subU64At, ``fwd_subU64AtErr),
-  (``Math.mulDiv64, ``fwd_mulDiv64),
-  (``CPI.zeroWords, ``fwd_zeroWords),
-  (``CPI.checkSystemProg, ``fwd_checkSystemProg),
-  (``CPI.checkTokenProg, ``fwd_checkTokenProg),
-  (``AccountView.requireSigner, ``fwd_checkSigner),
-  (``AccountView.requireWritable, ``fwd_checkWritable),
-  (``requireSigner, ``fwd_checkSigner),
-  (``requireWritable, ``fwd_checkWritable),
-  (``sysGetClock, ``fwd_getClock)]
+attribute [svm_fwd_rule] fwd_pure fwd_require fwd_parseIxOnly fwd_nextCursor fwd_parse1 fwd_parseStrict1
+   fwd_unpack1 fwd_parse2 fwd_parseStrict2 fwd_unpack2 fwd_parse3 fwd_parseStrict3 fwd_unpack3 fwd_parse4
+   fwd_parseStrict4 fwd_unpack4 fwd_parse5 fwd_parseStrict5 fwd_unpack5 fwd_parse6 fwd_parseStrict6
+   fwd_unpack6 fwd_parse7 fwd_parseStrict7 fwd_unpack7 fwd_parse8 fwd_parseStrict8 fwd_unpack8 fwd_rawLoadU8
+   fwd_loadU8 fwd_rawStoreU8 fwd_storeU8 fwd_readIxU8 legacyIxU8 legacyIxU64 fwd_loadPubkeyAt
+   fwd_storePubkeyAt fwd_rawLoadU16 fwd_loadU16 fwd_rawStoreU16 fwd_storeU16 fwd_readIxU16 fwd_rawLoadU32
+   fwd_loadU32 fwd_rawStoreU32 fwd_storeU32 fwd_readIxU32 fwd_rawLoadU64 fwd_loadU64 fwd_rawStoreU64
+   fwd_storeU64 fwd_readIxU64 fwd_dataLen fwd_isSigner fwd_isWritable fwd_isExecutable fwd_lamports
+   fwd_checkSigner fwd_checkWritable fwd_checkExecutable fwd_checkOwned fwd_checkMagic fwd_pubkeyEq
+   fwd_pubkeyIsZero fwd_requireKeyEq fwd_requireKeyNe fwd_checkedAdd64 fwd_checkedSub64 fwd_checkedMul64
+   fwd_addU64AtErr addU64AtRule fwd_pubkeyCopy fwd_stackAlloc fwd_log64 fwd_sysLogComputeUnits fwd_getClock
+   fwd_getClockSlot fwd_subU64AtErr fwd_mulDiv64 fwd_zeroWords fwd_checkSystemProg fwd_checkTokenProg
+
+-- These aliases unfold to the registered primitives. Preserve the alias as an application head
+-- when an explicit override is present.
+private def forwardAlias : Name → Option Name
+  | ``SolanaM.pure => some ``Pure.pure
+  | ``requireSigner | ``AccountView.requireSigner => some ``checkSigner
+  | ``requireWritable | ``AccountView.requireWritable => some ``checkWritable
+  | ``sysGetClock => some ``getClock
+  | _ => none
+
+private def registeredRules (action : Expr) : CoreM (List Name) := do
+  let direct ← RuleRegistry.rulesFor action
+  let some alias := action.getAppFn.constName?.bind forwardAlias | return direct
+  return direct ++ (← RuleRegistry.rulesFor (mkConst alias))
 
 private partial def actionHead (e : Expr) : MetaM Expr := do
   let e := (← instantiateMVars e).headBeta.consumeMData
@@ -1165,22 +1103,14 @@ private def solveSlotBound (g : MVarId) : TacticM Bool := g.withContext do
 
 private def ruleProof (thm action s : Expr) : TacticM Expr := do
   let (args, binders, ty) ← forallMetaTelescope (← inferType thm)
-  let ty := ty.headBeta.consumeMData
-  let ty ← if ty.isLet then whnfCore ty else pure ty
-  if ty.isAppOf ``TxExecState || ty.isAppOf ``TxExecution then
-    -- The pre-state determines transaction parameters but does not determine the proof-relevant bundle.
-    for arg in args do
-      if !(← arg.mvarId!.isAssigned) && (← inferType arg).isAppOf ``TxSlotBundle then
-        if let some bundle ← getBundle s then
-          unless ← isDefEq arg bundle do throwError "transaction bundle does not match"
-    unless (← isDefEq action (ty.getArg! 2)) && (← isDefEq s (ty.getArg! 3)) do
-      throwError "execution rule does not match {action}"
-  else
-    let some (_, lhs, rhs) := ty.eq? | throwError "expected a forward certificate or a success equation"
-    unless lhs.isApp && rhs.isAppOf ``SvmStep.ok do
-      throwError "expected an equation with a successful run on the right"
-    unless (← isDefEq action lhs.appFn!) && (← isDefEq s lhs.appArg!) do
-      throwError "success equation does not match {action}"
+  let (op, input) ← RuleRegistry.operation ty
+  -- The pre-state determines transaction parameters but does not determine the bundle proof.
+  for arg in args do
+    if !(← arg.mvarId!.isAssigned) && (← inferType arg).isAppOf ``TxSlotBundle then
+      if let some bundle ← getBundle s then
+        unless ← isDefEq arg bundle do throwError "transaction bundle does not match"
+  unless (← isDefEq action op) && (← isDefEq s input) do
+    throwError "forward rule does not match {action}"
   for (arg, bi) in args.zip binders do
     unless ← arg.mvarId!.isAssigned do
       if bi.isInstImplicit then
@@ -1189,22 +1119,44 @@ private def ruleProof (thm action s : Expr) : TacticM Expr := do
       else
         unless ← solveSlotBound arg.mvarId! do solve arg.mvarId!
   let proof ← instantiateMVars (mkAppN thm args)
-  if ty.isAppOf ``Eq then mkAppM ``fwd_of_eq #[proof] else pure proof
+  if proof.hasExprMVar then throwError "unresolved forward rule arguments"
+  return proof
 
-private def unpackProof (proof : Expr) : TacticM Expr := do
-  unless (← inferType proof).isAppOf ``TxExecution do return proof
-  let p ← Term.exprToSyntax proof
-  let cert ← freshIdent
-  let post ← freshIdent
-  evalTactic (← `(tactic| obtain ⟨_, _, $cert:ident, $post:ident⟩ := $p))
-  withMainContext do
-    return .fvar (← getLocalDeclFromUserName cert.getId).fvarId
-where
-  freshIdent : TacticM Ident := return mkIdent (← mkFreshUserName `forward)
+private def forwardProofType (proof : Expr) : MetaM Expr := do
+  let ty := (← instantiateMVars (← inferType proof)).headBeta.consumeMData
+  if ty.isLet then whnfCore ty else pure ty
+
+private partial def notePost (proof : Expr) : TacticM Unit := withMainContext do
+  if (← forwardProofType proof).isAppOfArity ``And 2 then
+    let right ← mkAppM ``And.right #[proof]
+    notePost (← mkAppM ``And.left #[proof])
+    notePost right
+  else
+    let (_, g) ← (← getMainGoal).note (← mkFreshUserName `forwardPost) proof
+    replaceMainGoal [g]
+
+private partial def unpackProof (proof : Expr) : TacticM Expr := withMainContext do
+  let ty ← forwardProofType proof
+  if ty.isAppOf ``TxExecution then
+    let p ← Term.exprToSyntax proof
+    let cert := mkIdent (← mkFreshUserName `forwardCert)
+    let post := mkIdent (← mkFreshUserName `forwardPost)
+    evalTactic (← `(tactic| obtain ⟨_, _, $cert:ident, $post:ident⟩ := $p))
+    withMainContext do notePost (← getLocalDeclFromUserName post.getId).toExpr
+    return ← withMainContext do
+      return (← getLocalDeclFromUserName cert.getId).toExpr
+  if ty.isAppOf ``Exists then
+    let p ← Term.exprToSyntax proof
+    let rest := mkIdent (← mkFreshUserName `forwardFact)
+    evalTactic (← `(tactic| obtain ⟨_, $rest:ident⟩ := $p))
+    return ← unpackProof (← withMainContext do return (← getLocalDeclFromUserName rest.getId).toExpr)
+  if ty.isAppOf ``And then
+    notePost (← mkAppM ``And.right #[proof])
+    return ← withMainContext do unpackProof (← mkAppM ``And.left #[proof])
+  return proof
 
 private def certificateType (cert : Expr) : MetaM Expr := do
-  let ty := (← instantiateMVars (← inferType cert)).headBeta.consumeMData
-  let ty ← if ty.isLet then whnfCore ty else pure ty
+  let ty ← forwardProofType cert
   unless ty.isAppOfArity ``TxExecState 6 do
     throwError "expected an exact forward certificate{indentExpr ty}"
   return ty
@@ -1222,43 +1174,70 @@ private def bindArgs? (e : Expr) : Option (Expr × Expr) :=
     some (e.appFn!.appArg!, e.appArg!)
   else none
 
+private def runEquation (proof : Expr) : MetaM Expr := do
+  let ty ← forwardProofType proof
+  if ty.isAppOf ``TxExecState then
+    return mkAppN (mkConst ``TxExecState.run) (ty.getAppArgs ++ #[proof])
+  return proof
+
+private theorem branchRun {α : Type} {m n : SolanaM α} {s t : SvmState} {r : α}
+    (eq : m = n) (run : n s = .ok r t) : m s = .ok r t :=
+  eq.symm ▸ run
+
 private partial def evaluate (action s : Expr) (rules : Array Expr) : TacticM Expr :=
   withIncRecDepth <| withMainContext do
     let action ← actionHead action
+    for rule in rules do
+      let saved ← saveState
+      try return ← unpackProof (← ruleProof rule action s)
+      catch _ => saved.restore
     if let some (m, f) := bindArgs? action then
       let h ← evaluate m s rules
-      noteFrame h
-      let hTy ← withMainContext (certificateType h)
-      let k ← evaluate (f.beta #[hTy.getArg! 4]) (hTy.getArg! 5) rules
+      let (r, t, ht, hr) ← withMainContext do
+        let ht ← forwardProofType h
+        let hr ← runEquation h
+        let some (_, _, rhs) := (← forwardProofType hr).eq? | throwError "invalid forward step"
+        if ht.isAppOf ``TxExecState then noteFrame h
+        return (rhs.getArg! 1, rhs.getArg! 2, ht, hr)
+      let k ← evaluate (f.beta #[r]) t rules
       return ← withMainContext do
-        let kTy ← certificateType k
-        return mkAppN (mkConst ``bindWith) #[hTy.getArg! 0, kTy.getArg! 0, hTy.getArg! 1, kTy.getArg! 1,
-          hTy.getArg! 2, hTy.getArg! 3, hTy.getArg! 5, kTy.getArg! 5, hTy.getArg! 4, kTy.getArg! 4, f, h, k]
+        let kt ← forwardProofType k
+        if ht.isAppOf ``TxExecState && kt.isAppOf ``TxExecState then
+          return mkAppN (mkConst ``bindWith) #[ht.getArg! 0, kt.getArg! 0, ht.getArg! 1, kt.getArg! 1,
+            ht.getArg! 2, ht.getArg! 3, t, kt.getArg! 5, r, kt.getArg! 4, f, h, k]
+        mkAppM ``bindEq #[f, hr, ← runEquation k]
     if action.isAppOfArity ``ite 5 || action.isAppOfArity ``dite 5 then
       let c := action.getArg! 1
       let d := action.getArg! 2
       let yes := action.getArg! 3
       let no := action.getArg! 4
       let dep := action.isAppOf ``dite
-      if let some hc ← tryProof c then
-        let k ← evaluate (if dep then yes.beta #[hc] else yes) s rules
-        return ← withMainContext <| if dep then mkAppM ``diteTrue #[d, yes, no, hc, k]
-          else mkAppM ``iteTrue #[d, no, hc, k]
-      if let some hc ← tryProof (mkApp (mkConst ``Not) c) then
-        let k ← evaluate (if dep then no.beta #[hc] else no) s rules
-        return ← withMainContext <| if dep then mkAppM ``diteFalse #[d, yes, no, hc, k]
+      let (positive, hc) ← if let some hc ← tryProof c then pure (true, hc)
+        else if let some hc ← tryProof (mkApp (mkConst ``Not) c) then pure (false, hc)
+        else throwError "forward execution could not select a branch for{indentExpr c}"
+      let chosen := if positive then yes else no
+      let k ← evaluate (if dep then chosen.beta #[hc] else chosen) s rules
+      return ← withMainContext do
+        if (← forwardProofType k).isAppOf ``TxExecState then
+          if dep then mkAppM (if positive then ``diteTrue else ``diteFalse) #[d, yes, no, hc, k]
+          else if positive then mkAppM ``iteTrue #[d, no, hc, k]
           else mkAppM ``iteFalse #[d, yes, hc, k]
-      throwError "forward execution could not select a branch for{indentExpr c}"
-    for rule in rules do
+        else
+          let rule := if dep then (if positive then ``dite_eq_left else ``dite_eq_right)
+            else if positive then ``ite_eq_left else ``ite_eq_right
+          let eq ← mkAppOptM rule #[some c, some d, some hc, some (action.getArg! 0), some yes, some no]
+          mkAppM ``branchRun #[eq, k]
+    let mut failure := none
+    for name in ← registeredRules action do
       let saved ← saveState
-      try return ← unpackProof (← ruleProof rule action s)
-      catch _ => saved.restore
-    if let some name := action.getAppFn.constName?.bind forwardRules.get? then
-      return ← unpackProof (← ruleProof (← mkConstWithFreshMVarLevels name) action s)
+      try return ← unpackProof (← ruleProof (← mkConstWithFreshMVarLevels name) action s)
+      catch ex =>
+        saved.restore
+        if failure.isNone then failure := some ex
+    if let some ex := failure then throw ex
     if let some unfolded ← unfoldDefinition? action then
       return ← evaluate unfolded s rules
-    throwError "no forward rule for{indentExpr action}; provide a certificate with 'using'"
-
+    throwError "no forward rule for{indentExpr action}; provide a success theorem with 'using'"
 
 private partial def executionInput (ty : Expr) : MetaM (Expr × Expr) := do
   let ty := (← instantiateMVars ty).headBeta.consumeMData
@@ -1392,6 +1371,9 @@ private partial def placeSpan (hx : Expr) (span target : Expr) : TacticM Expr :=
     | exact Or.inl (by svm_wire_arith)
     | (right; first | svm_dirty_sub | solve_by_elim))) then
     return ← instantiateMVars proof
+  if let some reduced ← unfoldDefinition? span then
+    if reduced.isAppOf ``Or || reduced.isAppOf ``inSpan || reduced.isAppOf ``inSpanNat then
+      return ← placeSpan hx reduced target
   throwError "forward frame cannot place the write footprint{indentExpr span}"
 
 private def fitMemory (cert target : Expr) : TacticM Expr := withMainContext do
@@ -1422,6 +1404,8 @@ private def readAfterWrite? (read : Expr) : MetaM (Option (Expr × Expr)) := do
   unless state.isAppOfArity write 3 do return none
   let addr := read.appArg!
   let written := state.getArg! 1
+  if addr == written then
+    return some (mkAppN (mkConst rule) state.getAppArgs, state.appArg!)
   let mut base := addr
   let mut addrEq := none
   if addr.isAppOfArity ``HAdd.hAdd 6 then
@@ -1440,6 +1424,7 @@ private def readAfterWrite? (read : Expr) : MetaM (Option (Expr × Expr)) := do
 
 private def tryPost (g : MVarId) : TacticM Unit := g.withContext do
   if ← exactLocal g then return
+  if ← trySolve g (← `(tactic| with_reducible assumption)) then return
   let saved ← saveState
   try
     if let some (_, lhs, rhs) := (← instantiateMVars (← g.getType)).eq? then
@@ -1462,23 +1447,63 @@ private def tryPost (g : MVarId) : TacticM Unit := g.withContext do
     discard (closeReads g)
   catch _ => saved.restore
 
+private partial def finishPost (cert : Expr) (goal : MVarId) : TacticM Unit := do
+  let target := (← goal.getType).headBeta.consumeMData
+  if target.isAppOfArity ``And 2 then
+    if ← exactLocal goal then return
+    let (l, r) ← goal.withContext do
+      let l ← mkFreshExprSyntheticOpaqueMVar (target.getArg! 0)
+      let r ← mkFreshExprSyntheticOpaqueMVar target.appArg!
+      goal.assign (mkAppN (mkConst ``And.intro) (target.getAppArgs ++ #[l, r]))
+      return (l.mvarId!, r.mvarId!)
+    setGoals ((← getGoals).flatMap fun g => if g == goal then [l, r] else [g])
+    finishPost cert l
+    finishPost cert r
+    return
+  if target.isAppOfArity ``MemStackOr 3 && (← forwardProofType cert).isAppOf ``TxExecState then
+    let saved ← saveState
+    try
+      let ct ← certificateType cert
+      if ← isDefEq (target.getArg! 0) (ct.getArg! 3) then
+        if ← isDefEq (target.getArg! 1) (ct.getArg! 5) then
+          goal.assign (← fitMemory cert (target.getArg! 2))
+          return
+    catch _ => pure ()
+    saved.restore
+  tryPost goal
+
+private theorem runCongr {α : Type} {m : SolanaM α} {s t u : SvmState} {r q : α}
+    (run : m s = .ok r t) (result : r = q) (state : t = u) : m s = .ok q u :=
+  result ▸ state ▸ run
+
 private partial def finish (cert : Expr) : TacticM Unit := withMainContext do
   let g ← getMainGoal
   let ty := (← instantiateMVars (← g.getType)).headBeta.consumeMData
-  let ct ← certificateType cert
-  let run := mkAppN (mkConst ``TxExecState.run) (ct.getAppArgs ++ #[cert])
+  let run ← runEquation cert
+  let some (_, lhs, rhs) := (← forwardProofType run).eq? | throwError "invalid forward step"
+  let r := rhs.getArg! 1
+  let t := rhs.getArg! 2
   if ty.isAppOf ``Eq then
     if ← withReducible (isDefEq ty (← inferType run)) then
       g.assign run
       replaceMainGoal []
     else
-      let run ← Term.exprToSyntax run
-      evalTactic (← `(tactic| first | exact $run | rw [show _ from $run]))
-      if let next :: _ ← getUnsolvedGoals then tryPost next
+      let some (_, _, wanted) := ty.eq? | throwError "expected a successful run equation"
+      unless wanted.isAppOfArity ``SvmStep.ok 3 do throwError "expected a successful result"
+      let result ← mkFreshExprSyntheticOpaqueMVar (← mkEq r (wanted.getArg! 1))
+      let state ← mkFreshExprSyntheticOpaqueMVar (← mkEq t (wanted.getArg! 2))
+      let proof := mkAppN (mkConst ``runCongr) #[rhs.getArg! 0, lhs.appFn!, lhs.appArg!, t, wanted.getArg! 2,
+        r, wanted.getArg! 1, run, result, state]
+      g.assign proof
+      replaceMainGoal [result.mvarId!, state.mvarId!]
+      if ← withReducible (isDefEq t (wanted.getArg! 2)) then
+        state.mvarId!.assign (← mkEqRefl t)
+      else tryPost state.mvarId!
+      if ← withReducible (isDefEq r (wanted.getArg! 1)) then
+        result.mvarId!.assign (← mkEqRefl r)
+      else tryPost result.mvarId!
   else if ty.isAppOf ``ExecOk || ty.isAppOf ``ExecFramed then
-    let s := ct.getArg! 3
-    let r := ct.getArg! 4
-    let t := ct.getArg! 5
+    let s := lhs.appArg!
     let post ← mkFreshExprSyntheticOpaqueMVar (ty.appArg!.beta #[r, t])
     if ty.isAppOf ``ExecOk then
       g.assign (mkAppN (mkConst ``ExecOk.of_eq) (ty.getAppArgs ++ #[r, t, run, post]))
@@ -1490,23 +1515,29 @@ private partial def finish (cert : Expr) : TacticM Unit := withMainContext do
       g.assign (mkAppN (mkConst ``ExecFramed.of_eq)
         (ty.getAppArgs ++ #[r, t, run, mem, ← instantiateMVars sp, post]))
     replaceMainGoal [post.mvarId!]
-    tryPost post.mvarId!
+    finishPost cert post.mvarId!
   else if ty.isAppOf ``TxExecState then
     let mem ← fitMemory cert (ty.getArg! 1)
     let proof ← Term.exprToSyntax (← mkAppM ``reframe #[cert, mem])
     evalTactic (← `(tactic| exact $proof))
   else if ty.isAppOf ``TxExecution then
-    let r ← Term.exprToSyntax (ct.getArg! 4)
-    let t ← Term.exprToSyntax (ct.getArg! 5)
+    let r ← Term.exprToSyntax r
+    let t ← Term.exprToSyntax t
     evalTactic (← `(tactic| refine ⟨$r, $t, ?_, ?_⟩))
     let [left, post] ← getUnsolvedGoals | throwError "unexpected transaction execution goals"
     setGoals [left]
     finish cert
     setGoals [post]
-    tryPost post
+    finishPost cert post
   else if ty.isAppOf ``Exists then
-    let dom := ty.getArg! 0
-    let witness := if ← isDefEq dom (mkConst ``SvmState) then ct.getArg! 5 else ct.getArg! 4
+    let witness ← lambdaTelescope ty.appArg! fun xs body => do
+      let execution ← RuleRegistry.conclusion body
+      let w := xs[0]!
+      if let some (_, _, ok) := execution.eq? then
+        if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 2 == w then return t
+        if ok.isAppOfArity ``SvmStep.ok 3 && ok.getArg! 1 == w then return r
+      if ← isDefEq (ty.getArg! 0) (mkConst ``SvmState) then return t
+      return r
     let w ← Term.exprToSyntax witness
     evalTactic (← `(tactic| refine ⟨$w, ?_⟩))
     finish cert
@@ -1517,7 +1548,7 @@ private partial def finish (cert : Expr) : TacticM Unit := withMainContext do
     finish cert
     let residual ← getUnsolvedGoals
     setGoals (residual ++ [right])
-    tryPost right
+    finishPost cert right
   else if let some unfolded ← unfoldDefinition? ty then
     replaceMainGoal [← g.replaceTargetDefEq unfolded]
     finish cert
@@ -1554,7 +1585,7 @@ private def executePrefix (action s : Expr) (rules : Array Expr) : TacticM Bool 
   withMainContext do
     let t := (← instantiateMVars (← (← getMainGoal).getType)).headBeta
     let fn ← Term.exprToSyntax f
-    let run ← Term.exprToSyntax (← mkAppM ``TxExecState.run #[h])
+    let run ← Term.exprToSyntax (← runEquation h)
     if t.isAppOf ``ExecFramed then
       let cert ← Term.exprToSyntax h
       let mem ← Term.exprToSyntax (← fitMemory h (t.getArg! 3))
@@ -1586,7 +1617,7 @@ private def closeScope (action : TacticM Unit) : TacticM Unit := do
 
 private partial def exposeStep (action : Expr) : MetaM Expr := withIncRecDepth do
   let e ← actionHead action
-  if (bindArgs? e).isSome || (e.getAppFn.constName?.bind forwardRules.get?).isSome ||
+  if (bindArgs? e).isSome || !(← registeredRules e).isEmpty ||
       e.isAppOfArity ``ite 5 || e.isAppOfArity ``dite 5 then return e
   if let some unfolded ← unfoldDefinition? e then return ← exposeStep unfolded
   return e
@@ -1807,13 +1838,15 @@ private def compileStep (bundleSyntax : Term) (dirtySyntax : Option Term) (rules
   let rules ← rulesSyntax.mapM (fun stx => elabTerm stx none)
   let cert ← evaluate action s rules
   withMainContext do
-    let ct ← certificateType cert
-    let t := ct.getArg! 5
-    let run ← mkAppM ``TxExecState.run #[cert]
-    let mem ← fitMemory cert (← mkAppM ``dirtyData #[bundle, dirty])
+    let run ← runEquation cert
+    let some (_, _, result) := (← forwardProofType run).eq? | throwError "expected a successful transaction execution"
+    let t := result.getArg! 2
+    let region ← mkAppM ``dirtyData #[bundle, dirty]
+    let mem ← if (← forwardProofType cert).isAppOf ``TxExecState then fitMemory cert region
+      else requireProof (← mkAppM ``MemStackOr #[s, t, region]) (← `(tactic| assumption))
     let committed := mkAppN (mkConst ``commitTx) #[bs.getArg! 0, bs.getArg! 1, bs.getArg! 2, t]
     let sign := mkAppN (mkConst ``txSignersAllowed) #[args[2]!, args[4]!, args[9]!]
-    let hSign ← requireProof (← whnfCore sign) (← `(tactic| first | assumption | simp [*]))
+    let hSign ← requireProof (← whnf sign) (← `(tactic| first | assumption | simp [*]))
     let writable := mkAppN (mkConst ``txSlotsWritable) (bs.getAppArgs ++ #[bundle, dirty])
     let hw ← requireProof (← whnfCore writable) (← `(tactic| svm_wire_writable))
     let pair := mkAppN (mkConst ``stepWithReadback)
