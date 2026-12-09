@@ -35,6 +35,7 @@ import LeanSVM.Verify.TypedAccounts
 import LeanSVM.Verify.TypedArray
 import LeanSVM.Verify.TypedCpi
 import LeanSVM.Verify.TypedProgram
+import LeanSVM.Verify.TxCommitFrame
 import LeanSVM.Verify.TypedArrayExt
 import LeanSVM.Verify.TypedTrail
 import LeanSVM.Verify.TypedCpiExt
