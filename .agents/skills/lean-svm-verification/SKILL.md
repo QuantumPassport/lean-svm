@@ -36,6 +36,11 @@ Apply these rules at **every** verification step:
    - Target **<5 s per lemma**, **<30 s per file**, one file per headline theorem + `Assumptions.lean` + `Composition.lean`.
    - Prefer `mvcgen` (`LeanSVM.Verify.Specs`) + write footprints (`WritesWithin`) + `FieldSpan` `decide` over manual `bind_ok_elim` chains and per-field frame lemmas.
 
+9. **Hardened hygiene gate (`LeanSVM.Verify.Hygiene`):**
+   - Run `Hygiene.auditNamespace "MyProtocol."` in CI: it fails on any **unconstrained / unused existential** (`∃ x, …` where `x` is never bound by an equation/relation) and on any axiom outside `[propext, Classical.choice, Quot.sound]`.
+   - **NEVER use `decide +kernel` (or `native_decide`) on `SolanaM` / `dispatch` execution.** Concrete-execution `decide` is not a proof about the handler; prove universal symbolic statements (`mvcgen`, `svm_peel_all`, `handler_lift_*`) over arbitrary states/inputs. (`decide` stays fine for tiny closed facts: `FieldSpan` disjointness, constants.)
+   - Zero warnings: build with `lake build -DwarningAsError=true`.
+
 ### Proof-Driven Development (PDD) for ALL Smart Contract Bug Fixes
 
 Apply this workflow to **ALL** smart contract bug fixes (and formal model fixes) — **both internally discovered AND especially externally reported** (NEVER trust external reporter patches without independent audit!):
@@ -119,9 +124,117 @@ theorem withdraw_guard_spec (ownerAcc vaultAcc : AccountView) (expectedOwner del
 2. Preserve ANY untouched account/field in 1 line via `WritesWithin.readU64_disjoint_span` / `WritesWithin.readPubkey_disjoint_span`.
 3. For intra-struct fields at constant offsets, declare a `List FieldSpan`, prove `StructLayout.pairwiseDisjoint myLayout = true := by decide`, and discharge read-over-write goals in 1 line via `readU64_writeU64_field_disj` (passing `by decide` for `FieldSpan.disjoint`).
 
-### 3.3 Module Map & Full API Reference
+### 3.3 Typed DSL Guide (declare layouts once; get offsets, readers, frames & proofs for free)
 
-See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference across all 7 modules:
+`import LeanSVM.Verify` pulls in every `Typed*` module and `SvmPeel` + `TxCommitFrame`. **It does NOT import `MathAuto` or `Hygiene`** — add `import LeanSVM.Verify.MathAuto` / `import LeanSVM.Verify.Hygiene` explicitly. All modules live at `LeanSVM/Verify/<Name>.lean`.
+
+| Module (`LeanSVM.Verify.*`) | Use it for |
+|---|---|
+| `TypedStruct` | `svm_struct` — typed account layout + generated accessors & refinement theorems |
+| `TypedAccounts` | `svm_accounts` — declarative account checks/unpack + `TxSlotBundle` lifters (`check*`, `unpack1..8`) |
+| `TypedArray` / `TypedArrayExt` | Fixed-stride slot arrays: `TypedArraySlot`, `readElem`/`writeElem`, `forEachSlot`/`foldSlots`/`findFirstSlot`, `updateSlotField*`, `findFirstSlotEarly`, `zeroWordsRun` |
+| `TypedCpi` / `TypedCpiExt` | CPI framing: `cpi_preserves_other_slots`, SPL `TransferChecked`/System frames, program-ID pinning, `getClockSlotWithErr`, `callExternalSigned1/2/3` |
+| `TypedIx` | Instruction-data decoders `ixReadU8/U16/U32/U64/OptU64/Pubkey` + readback |
+| `TypedTrail` | Trailing-account unpackers `parseStrict{1..7}Trail`, `walkAccountsLoop`, `findAccountInTrail` |
+| `TypedMath` | `checkedAdd64Err`, `satSub64`, `require{Le,Lt,Ne,Pos}64`, `mulDivFloor64`/`mulDivCeil64`, `bpsFloor64`/`bpsCeil64`, `clampMove64`, `kUpdate64` |
+| `TypedProgram` | `svm_codec`, `TypedStructArray`, `readIx*`, `svm_dispatch`, SPL-CPI + struct lifters |
+
+**Define an account (`svm_struct`)** — field types `u8 u16 u32 u64 pubkey` (or `UInt8…`/`Pubkey`); omit `@ off` for sequential auto-layout, or give explicit offsets. Disjointness/fit are checked by `decide` at declaration time:
+
+```lean
+svm_struct Vault where
+  | magic  : u32    @ 0
+  | amount : u64    @ 8
+  | owner  : pubkey @ 16
+```
+
+Generates (for each field `f`): `Vault.size`, `Vault.fOff` (e.g. `Vault.amountOff`), `Vault.fieldSpans`, `Vault.fieldSpans_disjoint`, `Vault.fieldSpans_fit`, pure record `Vault`, `Vault.read s base`, `Vault.readBytes ba`, `Vault.toTypedArraySlot`, `Vault.write`/`write_writesWithin`; `SolanaM` accessors `get_f`/`set_f` (+ `add_f`/`sub_f` for `u64`; `ptr_f`/`copy_f`/`eq_f`/`require_f`/`require_ne_f` for `pubkey`); theorems `get_f_ok_iff`, `read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx`. Theorems take `hv : SpanValid base Vault.size` (get it from a `TxSlotBundle`/`ValidSerializedInput`). *(There is no `*_offsets_rfl` theorem: offsets are `abbrev`s, so `rfl`/`decide` unfold them.)*
+
+```lean
+theorem deposit_spec (p d r : UInt64) (s s' : SvmState) (hv : SpanValid p Vault.size)
+    (h : Vault.add_amount p d Err.arithmeticOverflow s = .ok r s') :
+    Vault.read s' p = { Vault.read s p with amount := (Vault.read s p).amount + d } :=
+  (Vault.read_after_add_amount p d r s s' hv h).1
+```
+
+**Declare instruction accounts (`svm_accounts`)** — there is no `TxAccounts` type; the DSL is `svm_accounts` + `TxSlotBundle`. Slot attributes (comma-separated): `signer`, `writable`, `executable`, `owned <size>`, `magic <u32>`, `uninit`, `dup_of <slot>`, each optionally followed by `err <code>`; 1..8 slots; `dupErr` default is `Err.invalidAccountData`:
+
+```lean
+svm_accounts DepositAccs (dupErr := ERR_ALIASED) where
+  | payer : signer
+  | vault : writable, owned Vault.size, magic VAULT_MAGIC err ERR_BAD_MAGIC
+```
+
+Generates `DepositAccs.unpack : Ptr → SolanaM (a0 × … × ixS × pid)` (use in the handler) and `DepositAccs.Bundle` + `DepositAccs.unpack_sound hB h` (from `AgaveTxBounds` and a successful `unpack` on `serializeTx …`, get `∃ u : Bundle …` with `u.vault_owner`/`u.vault_magic`/`u.payer_signer`/`u.matcherPrg_executable`-style facts and `a0 = u.tx.slotPtr 0`). Manual alternatives: `unpack1..8`, `mkStrictBundle`, `TxSlotBundle.lift_checkSigner/lift_checkWritable/lift_checkOwned/lift_checkMagic/lift_checkOwnedMagic/lift_disj_data`.
+
+**Arrays / CPI / ix / trail / math / program** — copy-paste entry points (full list in the cheatsheet):
+
+```lean
+-- Arrays: one slot write leaves every other slot & outside bytes untouched
+#check @readElem_writeElem_ne ; #check @arrayView_writeElem ; #check @updateSlotFieldU64
+-- CPI: only callee-writable slots may change; all others preserved byte-for-byte
+#check @cpi_preserves_other_slots ; #check @splTransferCheckedSigned_bundle_preserves_struct
+#check @checkTokenProgWithErr ; #check @callExternalSigned1
+-- Ix decode / trailing accounts / math
+#check @ixReadU64 ; #check @parseStrict3Trail ; #check @walkAccountsLoop_spec ; #check @mulDivCeil64
+-- Program glue: uniform codec + opcode dispatch
+example : TypedStructCodec Vault := svm_codec Vault
+-- def handler … := svm_dispatch op with | 0 => init … | 1 => deposit …
+```
+
+**Certify the real binary:** `lake exe lean-svm certify MyProtocol MyProtocol.entrypoint`, then `lake exe lean-svm build MyProtocol MyProtocol.entrypoint -o target/p.so --certify` (emits the certified pre-peephole ELF with structural + `.text` verification).
+
+### 3.4 Proof Automation Toolkit
+
+**A. Handler → account-database lift (`LeanSVM.Verify.TxCommitFrame`, `import LeanSVM.Verify`).** Turn a memory-level handler spec into exact post-`commitTx` readbacks:
+
+- `TxSlotBundle c metas signers ix progId n` (in `LeanSVM.Verify`): the serialized slots as a verified bundle. Build with `AgaveConstructiveStep.ofBounds hBounds hKeysNodup` / `ofChainDataBounded`, `mkStrictBundle`, or `DepositAccs.unpack_sound`.
+- `TxCommitFrame.SlotReadback b sPost i` / `readback_of_header`: committed slot `i` has `data = readByteArray sPost (b.dataPtr i) size`, original owner/executable; `.readStruct` / `.readStructAt` / `.readArray` give typed reads of the committed account.
+- `handler_lift_cpiFree (hPre : sPre.mem = b.sPre.mem) (spec : ∀ s, handler sPre = .ok () s → MemStackOr sPre s (dirtyData b dirty)) hRun hw hAbsent : DataFrame b dirty sPost` — CPI-free handlers (prove `spec` with `WritesWithin`/`mvcgen`; `hw : ∀ j ∈ dirty, WritableSlot b j`, `hAbsent : CoversAbsentWritable b dirty`).
+- `handler_lift_splTransfer (slots : TransferSlots b) (hPol : CpiPolicyAgave progId hCpi) … : TransferFrame … ∧ b.key slots.authority ∈ signers` — handlers containing one `CPI.tokenTransferChecked` (`spec` supplies `mid`/`after` states + prefix/tail `MemStackOr`); yields exact `source_amount = amount_before - amount`, `destination_amount`, `debit_le`, `credit_fits`. `splTransfer_of_memStackOr` is the same lift between two explicit phases; `splTransferSigned_of_memStackOr` is the PDA-signed variant; `handler_lift_cpiFree_withCpi` for a non-default CPI handler.
+- `AgaveConstructiveStep.target_of_ok` / `target_of_ok_with_frame`: successful entrypoint run `prog ACC_MEM_LO b.sPre = .ok () sPost` ⟹ `ProgramAgaveStep` (feeds `ProgramAgaveTrace`/`ChainTrace`) + dirty-slot frame.
+
+**B. Forward symbolic execution (`LeanSVM.Verify.SvmPeel`).** Replaces hand-written `bind_ok_elim` towers:
+
+```lean
+import LeanSVM.Verify
+open LeanSVM
+-- GOTCHA: LoopFrame already exports bind_* lemmas with the same names; opening both makes
+-- `svm_peel*` ambiguous and elaboration times out (200k heartbeats). Hide the clashing names:
+open LeanSVM.Verify hiding bind_checkedAdd64_ok bind_checkedSub64_ok bind_loadU16_ok bind_loadU32_ok bind_loadU64_ok bind_loadU8_ok bind_pureM_ok bind_rawLoadU16_ok bind_rawLoadU32_ok bind_rawLoadU64_ok bind_require_ok
+open LeanSVM.Verify.SvmPeel
+
+example (acc : AccountView) (s s' : SvmState) (h : myHandler acc s = .ok () s') : … := by
+  unfold myHandler at h
+  svm_peel_all h     -- peels every linear step; guards appear as `hg`/`hc` facts, stores as `writeU*`
+  svm_peel h         -- then split a general one-armed `if` (two goals: hc : c / hc : ¬ c)
+```
+
+- `PureOp m` (typeclass): purity of any `do`-prefix (`pure`, `bind`, `require`, `ite`, `dite`, all `load*`/`rawLoad*`, `AccountView.*`, `checked*64`, `requireSigner/Writable/NonDup`, `pubkeyEq`) is **synthesized by instance search** — no manual `PureM.bind …` terms.
+- Peel lemmas: `bind_pureM_ok`, `bind_require_ok`, `bind_{load,rawLoad,store,rawStore}U{8,16,32,64}_ok`, `bind_checked{Add,Sub}64_ok`, `bind_ite_{require,pureM,unit}_ok`; **join-point** (`do`-notation `if c then a; rest else rest`) forms `ite_jp_require_ok`, `ite_jp_pureM_ok`, `ite_jp_unit_ok`.
+- `svm_peel_step h` (one linear step, never branches), `svm_peel h` (one step, splits general `if`), `svm_peel_all h` (all linear steps; stops at a branch, CPI, or custom helper — `unfold` the helper or prove its `_ok_iff` first).
+- **Long handlers:** `svm_peel_all` tries ~30 alternatives per step. On very long handlers (50+ steps) do **head-dispatched peeling** instead — peel in chunks (`svm_peel_all` on a sub-`do` helper you factor out and `unfold` separately), or rewrite explicitly with the specific `bind_*_ok` lemma for the head step — so each `theorem` stays under the **default** 200k heartbeats. Never raise `maxHeartbeats`.
+
+**C. UInt64 / DeFi arithmetic (`LeanSVM.Verify.MathAuto`; explicit `import LeanSVM.Verify.MathAuto`).**
+
+- `u64_arith` tactic: rewrites every `UInt64` `< ≤ = + - * /`/literal in goal+hyps to `Nat` (exact `% 2^64` semantics), adds `x.toNat < 2^64` per atom, closes with `omega`. For wrapping products with big literals, discharge with `toNat_mul_eq` first.
+- Bridges: `toNat_add_eq`/`toNat_sub_eq`/`toNat_mul_eq` (side-condition = no wrap), `toNat_div_eq`, `le_iff_toNat`, `lt_iff_toNat`, `eq_iff_toNat`.
+- Checked-op `.ok` lifts (hypothesis `h : op … s = .ok r s'`): `checkedAdd64_lift`, `checkedSub64_lift`, `checkedMul64_lift` (exact `r.toNat` + no-wrap + `s' = s`); `mulDiv64_lift` (floor sandwich `q*d ≤ a*b < (q+1)*d`, needs `8 ≤ s.stackSp.toNat`), `mulDiv64_lift_fast`, `mulDiv64Ceil_lift` (ceil sandwich `a*b ≤ q*d < a*b + d`).
+- Saturating ceil: `mulDiv64CeilSat`, `mulDiv64CeilSat_toNat`, `mulDiv64CeilSat_exact_iff` (`a*b ≤ (2^64-1)*d ↔ result = ⌈a*b/d⌉`).
+- `Nat` algebra (`MathSpecs.ceilDiv` is the ceiling primitive): `ceilDiv_eq`, `le_ceilDiv_mul`, `ceilDiv_mul_lt`, `floorDiv_le_ceilDiv`, `ceilDiv_le_floorDiv_add_one`, `ceilDiv_mono`, `ceilDiv_le_iff`, `ceilDiv_mul_self`; pro-rata `prorata_floor_trunc`/`prorata_floor_ge`/`prorata_floor_value`; ratio preservation `ratio_preserved_add` (floor-minted shares) / `ratio_preserved_sub` (ceil-burned); ADL/rounding bleed `bleed_le_one`, `bleed_zero_of_dvd`, `bleed_eq_one_of_mod_pos`, `bleed_eq_zero_iff`, `bleed_units_le`, `bleed_mulDiv_le_one`.
+
+**D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
+
+```lean
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "MyProtocol.")
+```
+
+Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.sound]` axioms. For witness records, also `Hygiene.auditRecordLinkage` / `auditRecordLinkageMulti` / `auditWitnessStructures` (every non-exempt field of a witness structure must be projected/constrained). See `LeanSVM/Verify/HygieneCheck.lean` for the SDK's own run. Rules: no `decide +kernel` on `SolanaM`/dispatch execution, no heartbeat bumps, `-DwarningAsError=true`.
+
+### 3.5 Module Map & Full API Reference
+
+See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–15 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`). Core modules:
 - `LeanSVM.Verify.Memory` — `Pubkey`, SPL Token v1 constants/accessors, `inSpan`/`spansDisjoint`/`memEqRange`/`memEqOutside`, stack discipline.
 - `LeanSVM.Verify.Pure` — `PureM` combinators & instances for all read-only primitives & `Input.parse*`.
 - `LeanSVM.Verify.Specs` — `LawfulMonad SolanaM`, `WP`/`WPMonad`, `_ok_iff`/`_succeeds`, `@[spec]` triples.
@@ -134,11 +247,11 @@ See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the compl
 
 ## 4. Verification & Audit Runbook
 
-Run all four checks before merging any proof PR:
+Run all four checks before merging any proof PR (plus `Hygiene.auditNamespace "MyProtocol."`, §3.4-D):
 
 ```bash
 # 1. Clean build (must have 0 errors, 0 warnings, 0 sorry)
-lake build
+lake build -DwarningAsError=true
 
 # 2. Axiom census (must report 0 violations outside [propext, Classical.choice, Quot.sound])
 lake env lean --stdin <<'EOF'

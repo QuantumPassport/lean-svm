@@ -98,3 +98,108 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 | `commitTx`, `commitTx_readOnly_eq`, `commitTx_single_writable`, `byteArrayReadU64_readByteArray`, `executeChainTxn`, `executeChainTxn_preserves` | Writes back ALL writable accounts in `metas` from `sPost` (propagating both program-owned state and CPI-mutated SPL/System accounts) and atomically reverts on `.err`. |
 | `ExternalCannotSign`, `ChainStep` (`targetTx`, `tick`, `externalTx`), `ChainTrace`, `chainTrace_preserves`, `chainTrace_monotonic`, `externalTx_pda_vault_non_debit`, `chainTrace_real_handler_witness` | Account-database multi-tx trace model with unforgeable top-level on-curve signers, non-decreasing lamport credits to `progId`-owned accounts, derived PDA vault non-debit, arbitrary external mutations/donations/slot jumps, and a real `SolanaM` handler non-vacuity witness! |
 | `VaultTransfer`, `netTransferDelta`, `VaultLedgerTrace`, `splBalance_preserved_of_writesWithin`, `vaultLedger_of_splTransferChecked_credit`, `vaultLedger_of_splTransferChecked_debit`, `vault_delta_eq_signed_transfers`, `vault_delta_single_credit`, `vault_delta_single_debit` | Generic token-ledger conservation + direct CPI → `VaultLedgerTrace` bridges: `Δ(splBalance vaultTok) = netTransferDelta transfers`. |
+
+---
+
+> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`). §14 `MathAuto` and §15 `Hygiene` need explicit `import LeanSVM.Verify.MathAuto` / `import LeanSVM.Verify.Hygiene`. Files: `LeanSVM/Verify/<Module>.lean`.
+
+## 8. `TypedStruct` — `svm_struct`
+
+`svm_struct Name where | f : u8|u16|u32|u64|pubkey (@ off)?` (sequential layout if `@` omitted; `decide`-checked).
+
+| Generated symbol | Purpose |
+|---|---|
+| `Name`, `Name.size`, `Name.fOff`, `Name.fieldSpans`, `Name.fieldSpans_disjoint`, `Name.fieldSpans_fit` | Pure record, byte size, per-field offset `abbrev`s, `FieldSpan` list + static disjointness/fit proofs (replaces hand-written `*_offsets_rfl`). |
+| `Name.read s base`, `Name.readBytes ba`, `Name.toTypedArraySlot`, `Name.write`, `Name.write_writesWithin` | Pure-record readers (state / `ByteArray`), array-slot codec, whole-struct writer. |
+| `Name.get_f`, `set_f`, `add_f`/`sub_f` (u64), `ptr_f`/`copy_f`/`eq_f`/`require_f`/`require_ne_f` (pubkey) | Zero-overhead `@[inline]` `SolanaM` accessors. |
+| `Name.get_f_ok_iff`, `read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `require_ne_f_ok_iff` | Pure-record refinement (`read s' p = { read s p with f := … }`). Need `hv : SpanValid base Name.size`. |
+| `Name.read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx` | Framing across `AccMemUnchanged` / `MemStackOr` / disjoint struct writes and `serializeTx`/`commitTx` byte readback. |
+| `loadPubkeyAt`, `storePubkeyAt`, `{storeU8,…,storePubkeyAt}_at_spec`, `*_writesWithin`, `readU*_after_write`, `readU*_eq_of_accUnch`, `SpanValid` | Generic building blocks the macro uses. |
+
+## 9. `TypedAccounts` — `svm_accounts`, `check*`, `unpack*`
+
+| Symbol | Purpose |
+|---|---|
+| `svm_accounts N (dupErr := E) where \| slot : attr, …` | 1..8 slots; attrs `signer`, `writable`, `executable`, `owned <size>`, `magic <u32>`, `uninit`, `dup_of <slot>`, each with optional `err <code>`. Generates `N.unpack` (handler-side), `N.Bundle`, `N.unpack_sound`. |
+| `checkSigner`, `checkWritable`, `checkExecutable`, `checkOwned`, `checkMagic`, `checkOwnedMagic`, `checkUninit`, `checkUninitErr` | Manual runtime slot checks (custom `err`). |
+| `unpack1..unpack8`, `unpackK_bundle`, `parse1..8_bundle`, `mkStrictBundle`, `mkCanonBundle` | Strict (reject dups) / canonical (resolve dups) unpackers → `TxSlotBundle`. |
+| `TxSlotBundle.{lift_progId,lift_read_keyPtr,lift_checkSigner,lift_checkWritable,lift_checkExecutable,lift_checkOwned,lift_checkMagic,lift_checkOwnedMagic,lift_checkUninit_err,lift_disj_data,data_disj_keyPtr}` | One-call lifts from runtime check success to key ∈ signers / writable meta / owner / magic / disjoint data spans. |
+
+## 10. `TypedArray` / `TypedArrayExt` — fixed-stride arrays
+
+| Symbol | Purpose |
+|---|---|
+| `slotAddr base idx stride`, `ArraySlotFrame` (`tailFrame`) | Slot addressing + geometry. |
+| `TypedArraySlot α`, `readElem`, `writeElem`, `arrayView`, `arraySnapshot`, `readElem_writeElem_self`, `readElem_writeElem_ne`, `arrayView_writeElem`, `arraySnapshot_writeElem` | Typed codec; writing slot `i` leaves all `j ≠ i` and outside bytes untouched. |
+| `forEachSlot`, `foldSlots`, `findFirstSlot` | Bounded typed loops (invariant, `MemStackOr`/`WritesWithin`, `SvmCpiPres`/`SvmMetaPres`, functional specs). |
+| `updateSlotField`, `updateSlotFieldU8/16/32/64`, `addSlotFieldU64`, `subSlotFieldU64`, `copySlotFieldPubkey`, `slotFieldWrite_preserves_other_slot(s)`, `slotFieldWrite_preserves_other_fields`, `arrayView_after_slotFieldWrite`, `arraySnapshot_after_slotFieldWrite` | In-place single-field slot mutation. |
+| `findFirstSlotEarly` (+ `_pureM`, `_memStackOr`, `_cpiPres`, `_metaPres`, `_spec`) | True early-exit scan (returns index or `count`). |
+| `zeroWordsRun`, `zeroWords_{metaPres,cpiPres,spec}`, `zeroInit_all_zero_fields`, `zeroInit_all_zero_fields_div8` | Zero-wipe init bridge for any `svm_struct` with `size % 8 = 0`. |
+
+## 11. `TypedCpi` / `TypedCpiExt` — CPI framing
+
+| Symbol | Purpose |
+|---|---|
+| `cpi_preserves_other_slots`, `TxSlotBundle.hdr_unchanged_of_inDirtyDataSlots`, `TxSlotBundle.slot_unchanged_of_memStackOr`, `TxSlotBundle.arraySnapshot_of_unchanged` | Callee-writable slots confined to `dirty` ⟹ every other slot (header + data) byte-identical. |
+| `splTransferCheckedSigned_{preserves_struct,preserves_array,bundle_frame,bundle_preserves_struct}`, `splTransfer_{preserves_struct,preserves_array}`, `systemTransfer_{ok,preserves_struct,preserves_array}` | SPL `TransferChecked` (± PDA seeds) and `SystemProgram::Transfer` frames over structs/arrays/bundles. |
+| `checkSystemProgWithErr`, `checkTokenProgWithErr` (+ `TxSlotBundle.lift_checkTokenProgWithErr` / `lift_checkTokenProg_ext` lifters) | Pin canonical System / SPL Token program IDs with custom error. |
+| `getClockSlotWithErr`, `getClockSlotWithErr_ok_iff`, `getClockSlotWithErr_preserves_bundle` | Typed `Clock.slot`. |
+| `TxSlotBundle.{systemAllocateSigned,systemAssignSigned,tokenInitializeAccount3}_bundle_frame` (+ `_preserves_struct/_array`) | Vault-creation CPI frames (namespace `TxSlotBundle.`). |
+| `callExternalSigned`, `callExternalSigned1/2/3`, `TxSlotBundle.callExternalSigned_bundle_preserves_other_slots` | Arbitrary external callee (matcher) with writable mask; discharges `hWrtConfined`. |
+
+## 12. `TypedIx` / `TypedTrail` / `TypedMath` / `TypedProgram`
+
+| Symbol | Purpose |
+|---|---|
+| `ixRequireMinLen`, `ixReadU8/U16/U32/U64/OptU8/OptU64/Pubkey` (+ `_ok_iff`, `PureM`, `MemStackOr`) | Wrap-free instruction-data decoders; serialized-`ixData` readback lemmas. |
+| `IxData`, `nthCursorAt`, `isNonDupAcc`, `unpackTrailPrefix`, `parseStrict{1..7}Trail` (+ `ValidSerializedInput.parseStrictNTrail_ok`, `parseStrictNTrail_bundle`), `walkAccountsLoop`(`_spec`, `_pure_spec`), `findAccountInTrail`(`_spec`, `_memStackOr_spec`) | Prefix + trailing-account cursor unpackers & loops. |
+| `checkedAdd64Err`, `checkedSub64Err`, `satSub64`, `satAdd64`, `minU64`, `maxU64`, `requireLe64/Lt64/Ne64/Pos64` | Custom-error checked/saturating ops & guards (all with `PureM`/`_ok_iff`). |
+| `mulDivFloor64`, `mulDivCeil64`, `bpsFloor64`, `bpsCeil64`, `clampMove64`, `kAddClamped64`, `kSubClamped64`, `kUpdate64`, `biasedDelta64` | Pro-rata/bps (`bpsFloor ≤ bpsCeil ≤ bpsFloor + 1`), biased index (`K_ZERO = 2^62`), clamped moves (`\|newP-oldP\| ≤ oldP*maxBps/10000`); waterfall conservation lemmas. |
+| `TypedStructCodec`, `svm_codec S`, `TypedStructArray` (header + N slots in one account) | Uniform pure-record codec; header/slot/cross-slot disjointness + readback. |
+| `readIxTag`, `readIxU8`, `readIxU64`, `dispatch2..dispatch6`, `svm_dispatch op with \| t => h …` | Opcode dispatch (unknown tag → `Err.invalidInstructionData`). |
+| `splTransferCheckedSigned_bundle_preserves_{struct_read,structArray}`, `splTransfer_bundle_preserves_{slot,struct_read,structArray}`, `splTransfer_bundle_commitTx`, `lift_checkTokenProg` (root-level) | SPL-CPI ⟷ `svm_struct` bridges. |
+
+## 13. `TxCommitFrame` & `SvmPeel`
+
+| Symbol | Purpose |
+|---|---|
+| `TxSlotBundle`, `TxCommitFrame.{dirtyKeys,dirtyData,CoversAbsentWritable,WritableSlot,SlotDisjoint,slotDisjoint}` | Serialized-slot bundle + dirty-set vocabulary. |
+| `TxCommitFrame.{Frame,DataFrame,SlotReadback,readback_of_header,of_memStackOr,accts_unchanged_of_memStackOr}` | Account-DB frame (`Frame.acct_unchanged/slot_unchanged/metadata_unchanged`) and exact committed-slot readback. |
+| `handler_lift_cpiFree`, `handler_lift_cpiFree_withCpi` | CPI-free handler memory spec ⟹ `DataFrame`. |
+| `TransferSlots`, `TransferFrame`, `splTransfer_of_memStackOr`, `splTransferSigned_of_memStackOr`, `handler_lift_splTransfer` | Handler with one SPL `TransferChecked` ⟹ exact source/destination amounts + `authority ∈ signers`. |
+| `AgaveConstructiveStep.{ofBounds,ofChainDataBounded,target_of_ok,target_of_ok_with_frame}` | Build bundles from chain bounds; successful entrypoint ⟹ `ProgramAgaveStep` + frame. |
+| `SvmPeel.PureOp` (+ `instBind/instIte/instDite/inst<Prim>`) | Instance-resolved purity of `do`-prefixes. |
+| `SvmPeel.bind_pureM_ok`, `bind_require_ok`, `bind_{load,rawLoad,store,rawStore}U{8,16,32,64}_ok`, `bind_{dataLen,isSigner,isWritable,pubkeyEq}_ok`, `bind_checked{Add,Sub}64_ok`, `bind_ite_{require,pureM,unit}_ok`, `ite_jp_{require,pureM,unit}_ok` | One-step peel lemmas; `ite_jp_*` = do-notation join-point `if`. |
+| `svm_peel_step h`, `svm_peel h`, `svm_peel_all h` | Tactics (see gotcha below). |
+
+**Gotcha — `bind_*` shadowing:** `LoopFrame` (in `LeanSVM.Verify`) defines `bind_{checkedAdd64,checkedSub64,loadU8,loadU16,loadU32,loadU64,pureM,rawLoadU16,rawLoadU32,rawLoadU64,require}_ok` too. Use
+
+```lean
+open LeanSVM.Verify hiding bind_checkedAdd64_ok bind_checkedSub64_ok bind_loadU16_ok bind_loadU32_ok bind_loadU64_ok bind_loadU8_ok bind_pureM_ok bind_rawLoadU16_ok bind_rawLoadU32_ok bind_rawLoadU64_ok bind_require_ok
+open LeanSVM.Verify.SvmPeel
+```
+
+(space-separated; verified: without `hiding`, `svm_peel_all` hits the default 200k-heartbeat timeout). On very long handlers use head-dispatched peeling (chunk into helper `do`-blocks / rewrite with the specific `bind_*_ok`) to stay under default heartbeats. `LoopFrame`'s older `svm_peel`/`svm_peels` remain available for loop bodies.
+
+## 14. `MathAuto` (`import LeanSVM.Verify.MathAuto`)
+
+| Symbol | Purpose |
+|---|---|
+| `u64_arith` | Tactic: `UInt64` goal/hyps → `Nat` (+ range facts) → `omega`. |
+| `toNat_add_eq`, `toNat_sub_eq`, `toNat_mul_eq`, `toNat_div_eq`, `le_iff_toNat`, `lt_iff_toNat`, `eq_iff_toNat`, `u64_max_eq` | Wrap-free `toNat` bridges. |
+| `checkedAdd64_lift`, `checkedSub64_lift`, `checkedMul64_lift`, `mulDiv64_lift`, `mulDiv64_lift_fast`, `mulDiv64Ceil_lift` | `.ok` ⟹ exact `Nat` result + no-wrap/floor/ceil sandwich + state facts. |
+| `mulDiv64CeilSat`, `mulDiv64CeilSat_toNat`, `mulDiv64CeilSat_exact_iff` | Pure saturating ceil mulDiv; exact iff `a*b ≤ (2^64-1)*d`. |
+| `MathSpecs.ceilDiv`, `ceilDiv_eq`, `le_ceilDiv_mul`, `ceilDiv_mul_lt`, `floorDiv_le_ceilDiv`, `ceilDiv_le_floorDiv_add_one`, `ceilDiv_mono`, `ceilDiv_le_iff`, `ceilDiv_mul_self` | Ceiling/floor algebra. |
+| `prorata_floor_trunc`, `prorata_floor_ge`, `prorata_floor_value` | Pro-rata floor shares never exceed deposit. |
+| `ratio_preserved_add`, `ratio_preserved_sub` | `M*b ≤ a*S` preserved under floor-mint / ceil-burn. |
+| `bleed_le_one`, `bleed_zero_of_dvd`, `bleed_eq_one_of_mod_pos`, `bleed_eq_zero_iff`, `bleed_units_le`, `bleed_mulDiv_le_one` | Ceil-vs-floor ADL/rounding bleed bounds (≤ 1 unit per op). |
+
+## 15. `Hygiene` (`import LeanSVM.Verify.Hygiene`)
+
+| Symbol | Purpose |
+|---|---|
+| `Hygiene.auditNamespace "Prefix."` | `MetaM` audit of every theorem under the prefix: 0 unconstrained/unused existentials; axioms strictly `[propext, Classical.choice, Quot.sound]`. Throws on violation. |
+| `Hygiene.checkRecordLinkage`, `auditRecordLinkage`, `auditRecordLinkageMulti` | Every non-exempt witness-record field is projected by the validator(s). |
+| `Hygiene.auditWitnessStructures nsPrefix structNames` | Existentially-quantified witness records must constrain every field. |
+
+Rules: **never** `decide +kernel` / `native_decide` on `SolanaM`/dispatch execution (universal symbolic proofs only); no heartbeat/recursion bumps; `lake build -DwarningAsError=true`.

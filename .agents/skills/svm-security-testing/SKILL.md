@@ -366,6 +366,37 @@ In multi-account / cross-margin protocols, allowing withdrawals, risk-increasing
 
 ---
 
+### 17. Oracle-Liveness, ADL Floor, Mint-Authority & Matcher-Seeding Bug Classes (Mainnet Audit Additions)
+
+Each entry: **Bug → Fix → Proof/Test.** Prove the fix as a universal theorem over the real handler (see `lean-svm-verification`), never by `decide +kernel` on an executed dispatch.
+
+1. **Dead-feed / wide-confidence oracle no-op crank refreshing `lastOracleSlot`.**
+   - *Bug:* A crank that reads a dead feed or a feed with confidence wider than the cap, applies no price change, yet still writes `lastOracleSlot = now`. Staleness never accrues, so the permissionless stale wind-down can never trigger (permanent liveness loss; users stay locked behind a "fresh" dead oracle).
+   - *Fix:* A no-op crank (dead feed, `conf > maxConf`, or no accepted price) MUST reject with `feedStale` and MUST NOT touch `lastOracleSlot`. Only an accepted, clamped price update may advance it.
+   - *Proof/Test:* `lastOracleSlot` only changes on an accepted update; LiteSVM: dead and wide-conf feeds → crank errors `feedStale`; after `staleSlots` the wind-down succeeds.
+
+2. **Post-ADL floor snap edge case (`eff == minOi && sameSideRem > 0`).**
+   - *Bug:* Ceil rounding in pro-rata ADL consumes ALL matched OI while healthy same-side legs remain. The handler stores `oi = 0, adl = 0` on `STATUS_ACTIVE`, leaving a live market with zero OI but live positions (broken ratio, stuck accounting).
+   - *Fix:* When `eff == minOi && sameSideRem > 0`, transition to wind-down (not `STATUS_ACTIVE` with zeroed OI/ADL).
+   - *Proof/Test:* Use `ceilDiv_*` / `ratio_preserved_sub` / `bleed_*` from `LeanSVM.Verify.MathAuto`; LiteSVM: build the exact boundary (matched OI == minOi, one healthy same-side leg) and assert status ≠ `ACTIVE` or OI/ADL consistent.
+
+3. **Reward/Mint authority checks gated by mode flags.**
+   - *Bug:* `freeze_authority == 0` (or mint-authority) checks live under `if mode == X`, so another mode accepts a freezable mint. Token-2022 mints with `Pausable (26)` or `PermissionedBurn (28)` can halt transfers/burns and lock the vault.
+   - *Fix:* Enforce `freeze_authority == 0` in ALL modes (unconditionally, before any branch). In the Token-2022 TLV loop, deny `Pausable (26)` and `PermissionedBurn (28)` (alongside the other denied extensions).
+   - *Proof/Test:* Theorem that every mode's init path implies `freeze_authority = 0`; LiteSVM: each mode × {freeze set, Pausable TLV, PermissionedBurn TLV} → rejected.
+
+4. **Matcher unseeded `lastFeedPrice` / raw-basis-inflated ADL reduce rebate.**
+   - *Bug:* `lastFeedPrice = 0` at init makes trade #1 compute skew/rebate from a raw basis against zero, inflating the reduce rebate; while an ADL-active flag is set, the raw basis is inflated further and the rebate drains the vault.
+   - *Fix:* Seed `lastFeedPrice` at init AND persist it on trade #1; when the ADL-active flag is set, neutralize skew and rebate (treat as 0).
+   - *Proof/Test:* Rebate ≤ configured bound for all states incl. fresh matcher; LiteSVM: first trade after init and trade under ADL-active both pay zero rebate.
+
+5. **Oracle `dt = 1` vs `dt ≥ 2` censorship compounding tightness.**
+   - *Bug:* A bound proved only for `dt = 1` (or only a clamp-per-slot with `dt ≥ 2` handled loosely) is not tight for censored gaps; per-update clamps compound differently across one big gap vs many single-slot steps.
+   - *Fix:* State the legal-schedule bound for BOTH `dt = 1` and `dt ≥ 2` gaps (update arrives after skipped slots, `K = 4`), and prove the margin inequality against the worse of the two.
+   - *Proof/Test:* Nat-arithmetic theorem over both schedules (see §11 and the `K`-slot blackout bound `T7` in `lean-svm-verification`); LiteSVM: replay a `dt = 1` chain and a single `dt = 5` gap to the same `p5` and assert `badDebt == 0`.
+
+---
+
 ## Pre-Deployment Verification Checklist
 
 Before deploying any `lean-svm` program to devnet or mainnet:
@@ -388,4 +419,9 @@ Before deploying any `lean-svm` program to devnet or mainnet:
    - `K = 4` consecutive adversarial leader slots & exact compounded move envelopes
    - Cross-market / multi-account isolation (unrelated adversarial market cannot steal funds or stale-oracle DoS healthy markets)
    - Anti-MEV / anti-spam batch clearing (`O(1)` settlement, irrevocable bids, virtual-reserve quiet-epoch cap, overflow-free self-calibration)
-5. **Run adversarial LiteSVM tests** covering every applicable item (#1–#15 above), plus a multi-step stateful invariant fuzzer against real SPL Token / Token-2022 / wSOL accounts (zero vault mocks).
+   - No-op / dead-feed / wide-confidence cranks reject with `feedStale` and never refresh `lastOracleSlot` (§17.1)
+   - Post-ADL floor snap: `eff == minOi && sameSideRem > 0` → wind-down, never `oi = 0, adl = 0` on `STATUS_ACTIVE` (§17.2)
+   - `freeze_authority == 0` enforced in ALL modes; Token-2022 `Pausable (26)` & `PermissionedBurn (28)` denied in the TLV loop (§17.3)
+   - Matcher `lastFeedPrice` seeded at init + persisted on trade #1; skew/rebate neutralized when ADL-active (§17.4)
+   - Censorship bounds verified for both `dt = 1` and `dt ≥ 2` oracle gaps (§17.5)
+5. **Run adversarial LiteSVM tests** covering every applicable item (#1–#17 above), plus a multi-step stateful invariant fuzzer against real SPL Token / Token-2022 / wSOL accounts (zero vault mocks).
