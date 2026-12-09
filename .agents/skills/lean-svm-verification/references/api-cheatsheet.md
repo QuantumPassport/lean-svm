@@ -445,3 +445,71 @@ open LeanSVM.Verify.TxForward LeanSVM.Verify.SymExec
 #check svmFrameClose
 #check svmCloseMem
 ```
+
+## 26. `AgaveAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.AgaveAuto`. Use `svm_agave_close` for routine serialization, slot geometry,
+codec readbacks, and commit frames. Build a `WireAuto.DirtySlotSet` once and apply its `commit`
+method to obtain exact lookups and typed readbacks for all dirty slots. `accountFrame_of_avoid`
+preserves the owner, data, and executable flag of present clean accounts and handles absent
+writable accounts that materialize. Supply `FrameAuto.CommitCoverage` when proving exact
+lookup equality, including account existence.
+
+Use `svm_cpi_close` with successful buffer-write equations, stack bounds, and CPI evidence.
+`CpiFrame.writeMeta` and `writeAccountInfo` return the decoded 16-byte and 56-byte ABI entries.
+`cpiPrivileges_of_resolved` checks resolved metas against caller writability, signer flags, and
+PDA signer seeds. `CpiFrame.preserve` chains the setup, syscall writeback, and handler tail.
+
+`svm_symexec` uses the registered SDK rules on import. `checkOwned` yields both the owner and
+exact data length. The classic SPL Token transfer rules take a `TransferContext`, a CPI
+policy for the caller, and stack room. Build the context with `TransferContext.of_bundle` when
+the handler prefix has only written stack and account data. The signed rule keeps the PDA
+derivation when the authority did not sign in the caller.
+
+Use `svm_agave_step` with a real Agave step and its protected-key frame, or
+`svm_agave_step [t₁, t₂, t₃]` to compose framed trace segments in order.
+`FramedAgaveTrace.preserves` carries any predicate on protected `Chain.accts` lookups.
+
+```lean
+import LeanSVM.Verify
+
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.AgaveAuto
+
+#check @validInput_of_sizes
+#check @slotSpans_disjoint
+#check @cleanSlot_unchanged
+#check @WireAuto.DirtySlotSet.commit
+#check @readStruct_of_lookup
+#check @readStruct_readAccDataBytes
+#check @TxForward.commitSlot_preserved
+#check @commitLookup_preserved
+#check @SlotsAvoid.of_dirtyData
+#check @accountFrame_of_avoid
+#check @CpiFrame.writeMeta
+#check @CpiFrame.writeAccountInfo
+#check @CpiFrame.preserve
+#check @cpiPrivileges_of_resolved
+#check @invoke_ok
+#check @TransferContext.of_bundle
+#check @step_tokenTransferChecked
+#check @step_tokenTransferCheckedSigned
+#check @FramedAgaveTrace.commit_mem
+#check @FramedAgaveTrace.preserves
+
+example {c : Chain} {ms : List TxAccMeta} {sg : List Pubkey}
+    {ix : ByteArray} {pid : Pubkey} {n : Nat} (b : TxSlotBundle c ms sg ix pid n) :
+    ValidSerializedInput b.sPre ACC_MEM_LO b.specs (UInt64.ofNat ix.size) := by
+  svm_agave_close
+
+example {p : Ptr} {a : AccountView} {s t : SvmState}
+    (bound : p.toNat + 56 ≤ STACK_MEM_HI.toNat)
+    (run : CPI.writeAccountInfo p a s = .ok () t) : MemStackOr s t (fun _ => False) := by
+  svm_cpi_close
+
+example {pid : Pubkey} {prog : SvmProgram} {off : IsOffCurvePda}
+    {pda signers inbound keep : Pubkey → Prop} {guard : ByteArray → Prop} {a b c : Chain}
+    (t₁ : TxForward.FramedAgaveTrace pid prog off pda signers inbound guard keep a b)
+    (t₂ : TxForward.FramedAgaveTrace pid prog off pda signers inbound guard keep b c) :
+    TxForward.FramedAgaveTrace pid prog off pda signers inbound guard keep a c := by
+  svm_agave_step [t₁, t₂]
+```

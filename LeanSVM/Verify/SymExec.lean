@@ -1808,9 +1808,12 @@ private def loop (ctx : Ctx) : Nat → MVarId → St → TacticM (List MVarId)
       if c == ``ite && act.getAppNumArgs == 5 then
         return ← branch (act.getArg! 1) ``bind_ite_pos ``bind_ite_neg
       if let some rule := ctx.rules[c]? then
+        let fact := match builtinRules[c]? with
+          | some builtin => if builtin.thm == rule.thm then builtin.fact else shortName c
+          | none => shortName c
         if rule.bindForm then
-          return ← next (← stepWith ctx g st rule.thm #[h] (shortName c) valName)
-        return ← next (← stepWith ctx g st ``step_bind #[h] (shortName c) valName (some rule.thm))
+          return ← next (← stepWith ctx g st rule.thm #[h] fact valName)
+        return ← next (← stepWith ctx g st ``step_bind #[h] fact valName (some rule.thm))
       if let some rule := builtinRules[c]? then
         return ← next (← stepWith ctx g st rule.thm #[h] rule.fact valName)
       if let some act' ← unfoldAction? ctx act then

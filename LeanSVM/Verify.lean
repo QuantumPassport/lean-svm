@@ -45,3 +45,4 @@ import LeanSVM.Verify.Harness
 import LeanSVM.Verify.SvmPeel
 import LeanSVM.Verify.Token2022Specs
 import LeanSVM.Verify.HandlerAuto
+import LeanSVM.Verify.AgaveAuto
