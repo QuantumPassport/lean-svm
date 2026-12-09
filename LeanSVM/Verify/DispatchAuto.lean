@@ -144,22 +144,24 @@ private def splitGuard (rule : Name) (run : Expr) (tags : List String) (slot : O
     facts := facts.push (← note ((slot.map (slotName tag)).getD (Name.mkSimple tag)) one)
   return (tail, facts)
 
+private def accountGuardRule (head : Name) : Option (Name × List String × Option Name) :=
+  match head with
+  | ``AccountView.requireNonDup | ``LeanSVM.requireNonDup => some (``bindNonDup, ["h_nd"], none)
+  | ``checkSigner | ``AccountView.requireSigner | ``LeanSVM.requireSigner =>
+    some (``PeelFrameAuto.bind_checkSigner_ok, ["h_sig"], none)
+  | ``checkWritable | ``AccountView.requireWritable | ``LeanSVM.requireWritable =>
+    some (``PeelFrameAuto.bind_checkWritable_ok, ["h_wr"], none)
+  | ``checkOwned => some (``PeelFrameAuto.bind_checkOwned_ok, ["h_own", "h_len"], none)
+  | ``checkOwnedMagic => some (``PeelFrameAuto.bind_checkOwnedMagic_ok, ["h_own", "h_len", "h_magic"], none)
+  | ``checkMagic => some (``PeelFrameAuto.bind_checkMagic_ok, ["h_magic"], none)
+  | ``ConstructiveAuto.requireDataLen => some (``TxEnv.step_requireDataLen, ["h_len"], none)
+  | ``ConstructiveAuto.requireOwner => some (``PeelFrameAuto.bind_requireKeyEq_ok, ["h_own"], none)
+  | ``LeanSVM.requireKeyEq => some (``PeelFrameAuto.bind_requireKeyEq_ok, ["h_own"], some ``AccountView.ownerPtr)
+  | _ => none
+
 private def checkedGuard (op : Expr) (slots : Array Expr) : MetaM (Option (Name × List String × Option Nat)) := do
   let some head := op.getAppFn.constName? | return none
-  let (rule, tags, project) ← match head with
-    | ``AccountView.requireNonDup | ``LeanSVM.requireNonDup => pure (``bindNonDup, ["h_nd"], none)
-    | ``checkSigner | ``AccountView.requireSigner | ``LeanSVM.requireSigner =>
-      pure (``PeelFrameAuto.bind_checkSigner_ok, ["h_sig"], none)
-    | ``checkWritable | ``AccountView.requireWritable | ``LeanSVM.requireWritable =>
-      pure (``PeelFrameAuto.bind_checkWritable_ok, ["h_wr"], none)
-    | ``checkOwned => pure (``PeelFrameAuto.bind_checkOwned_ok, ["h_own", "h_len"], none)
-    | ``checkOwnedMagic => pure (``PeelFrameAuto.bind_checkOwnedMagic_ok, ["h_own", "h_len", "h_magic"], none)
-    | ``checkMagic => pure (``PeelFrameAuto.bind_checkMagic_ok, ["h_magic"], none)
-    | ``ConstructiveAuto.requireDataLen => pure (``TxEnv.step_requireDataLen, ["h_len"], none)
-    | ``ConstructiveAuto.requireOwner | ``LeanSVM.requireKeyEq =>
-      pure (``PeelFrameAuto.bind_requireKeyEq_ok, ["h_own"],
-        if head == ``LeanSVM.requireKeyEq then some ``AccountView.ownerPtr else none)
-    | _ => return none
+  let some (rule, tags, project) := accountGuardRule head | return none
   let slot ← findSlot slots (op.getArg! 0) project
   let slot ← if slot.isNone && head == ``LeanSVM.requireKeyEq then
     findSlot slots (op.getArg! 1) project
@@ -173,22 +175,27 @@ private theorem readDataU32_eq (a : AccountView) (off : UInt64) (s : SvmState) :
   rw [u64_add_assoc]
   rfl
 
+private def accountReadRule (head : Name) : Option (Name × String × Option Name) :=
+  match head with
+  | ``AccountView.isSigner => some (``TxForward.fwd_isSigner, "h_sig", none)
+  | ``AccountView.isWritable => some (``TxForward.fwd_isWritable, "h_wr", none)
+  | ``AccountView.dataLen => some (``TxForward.fwd_dataLen, "h_len", none)
+  | ``AccountView.readDataU32 => some (``readDataU32_eq, "h_magic", none)
+  | ``loadU32 => some (``TxForward.fwd_loadU32, "h_magic", some ``AccountView.dataPtr)
+  | ``pubkeyEq => some (``TxForward.fwd_pubkeyEq, "h_own", some ``AccountView.ownerPtr)
+  | _ => none
+
+private def accountReadStep (head rule : Name) (args : Array Expr) (s : Expr) : MetaM Expr := do
+  let proof ← mkAppM rule (args.push s)
+  if head == ``AccountView.readDataU32 then pure proof else mkAppM ``TxForward.TxExecState.run #[proof]
+
 private def readRule (op s : Expr) (slots : Array Expr) : MetaM (Option (Expr × String × Option Nat)) := do
   let some head := op.getAppFn.constName? | return none
-  let (rule, tag, project) ← match head with
-    | ``AccountView.isSigner => pure (``TxForward.fwd_isSigner, "h_sig", none)
-    | ``AccountView.isWritable => pure (``TxForward.fwd_isWritable, "h_wr", none)
-    | ``AccountView.dataLen => pure (``TxForward.fwd_dataLen, "h_len", none)
-    | ``AccountView.readDataU32 => pure (``readDataU32_eq, "h_magic", none)
-    | ``loadU32 => pure (``TxForward.fwd_loadU32, "h_magic", some ``AccountView.dataPtr)
-    | ``pubkeyEq => pure (``TxForward.fwd_pubkeyEq, "h_own", some ``AccountView.ownerPtr)
-    | _ => return none
+  let some (rule, tag, project) := accountReadRule head | return none
   let args := op.getAppArgs
   let slot ← findSlot slots args[0]! project
   let slot ← if slot.isNone && head == ``pubkeyEq then findSlot slots args[1]! project else pure slot
-  let proof ← mkAppM rule (args.push s)
-  let step ← if head == ``AccountView.readDataU32 then pure proof else mkAppM ``TxForward.TxExecState.run #[proof]
-  return some (step, tag, slot)
+  return some (← accountReadStep head rule args s, tag, slot)
 
 private def strictInfo (action : Expr) : Option (Nat × Name × Name) :=
   match action.getAppFn.constName? with
@@ -289,6 +296,242 @@ private def peelAccounts (runId envId : Ident) : TacticM Unit := do
 /-- Peel the serialized parser and subsequent account reads/checks from a successful run. -/
 elab "svm_peel_accounts " run:ident " with " env:ident : tactic => focus do
   withoutRecover (peelAccounts run env)
+
+private theorem prefixCount {s : SvmState} {input : Ptr} {specs : List SerializedAccSpec} {len k : UInt64}
+    (valid : ValidSerializedInput s input specs len)
+    (bound : k ≤ UInt64.ofNat specs.length) (n : Nat) (eq : k.toNat = n) : n ≤ specs.length :=
+  eq ▸ countNat valid ▸ UInt64.le_iff_toNat_le.mp bound
+
+private theorem prefixIndex {i k n : Nat} (lt : Nat.blt i k = true) (le : k ≤ n) : i < n :=
+  Nat.lt_of_lt_of_le (Nat.le_of_ble_eq_true lt) le
+
+private theorem bindPrefixCursor {β : Type} {s t : SvmState} {r : β} {input : Ptr}
+    {specs : List SerializedAccSpec} {len : UInt64} {i : Nat} {f : Ptr → SolanaM β}
+    (valid : ValidSerializedInput s input specs len) (bound : i < specs.length) (j : Nat) (next : i + 1 = j)
+    (run : (AccountView.nextCursor (accPtr input specs i) >>= f) s = .ok r t) :
+    f (accPtr input specs j) s = .ok r t :=
+  next ▸ bindKnown (valid.nextCursor_at bound) run
+
+private theorem prefixNeOfBne {α : Type} [BEq α] [LawfulBEq α] {a b : α}
+    (h : (a != b) = true) : a ≠ b := bne_iff_ne.mp h
+
+private theorem magicLoad_eq (p : Ptr) (s : SvmState) : loadU32 p 0 s = .ok (s.readU32 p) s := by
+  simp only [loadU32, u64_add_0, rawLoadU32]
+
+private theorem magicRead_eq (a : AccountView) (s : SvmState) :
+    AccountView.readDataU32 a 0 s = .ok (s.readU32 a.dataPtr) s := by
+  simpa only [u64_add_0] using readDataU32_eq a 0 s
+
+-- Generate the fixed-arity eliminators once, using the parser's existing soundness theorems.
+local syntax "strict_prefix_rule " ident ident ident ident num : command
+
+local macro_rules
+  | `(strict_prefix_rule $rule $parser $sound $valid $arity:num) => do
+    let n := arity.getNat
+    let parsed := (List.range (n + 2)).toArray.map fun i => mkIdent (slotName "parsed" i)
+    let values ← parsed.mapM fun id => `(rcasesPat| $id:ident)
+    let refl ← `(rcasesPat| $(mkIdent `rfl):ident)
+    let eqs := parsed.map fun _ => refl
+    let mut tuple ← `(term| (⟨afterAccsPtr input specs + 8, len⟩, afterAccsPtr input specs + 8 + len))
+    let mut marks ← `(term| s.mem (accPtr input specs $(quote (n - 1))) = ABI.nonDupMarker)
+    for i in (List.range n).reverse do
+      tuple ← `(term| (accPtr input specs $(quote i), $tuple))
+      if i + 1 < n then
+        marks ← `(term| s.mem (accPtr input specs $(quote i)) = ABI.nonDupMarker ∧ $marks)
+    `(private theorem $rule {β : Type} {s t : SvmState} {input : Ptr}
+        {specs : List SerializedAccSpec} {len err : UInt64} {f} {r : β}
+        (hv : ValidSerializedInput s input specs len)
+        (run : ($parser input err >>= f) s = .ok r t) :
+        ($arity ≤ specs.length ∧ $marks) ∧ f $tuple s = .ok r t := by
+      obtain ⟨⟨$values,*⟩, u, hp, tail⟩ := (bind_ok_iff ..).mp run
+      have checked := $sound input err s u $parsed* hp
+      obtain ⟨$refl, count, $eqs,*, _⟩ := $valid hv hp
+      exact ⟨⟨count, checked.2.2⟩, tail⟩)
+
+strict_prefix_rule bindStrict3 Input.parseStrict3 Input.parseStrict3_sound ValidSerializedInput.parseStrict3_ok 3
+strict_prefix_rule bindStrict4 Input.parseStrict4 Input.parseStrict4_sound ValidSerializedInput.parseStrict4_ok 4
+strict_prefix_rule bindStrict5 Input.parseStrict5 Input.parseStrict5_sound ValidSerializedInput.parseStrict5_ok 5
+strict_prefix_rule bindStrict6 Input.parseStrict6 Input.parseStrict6_sound ValidSerializedInput.parseStrict6_ok 6
+strict_prefix_rule bindStrict7 Input.parseStrict7 Input.parseStrict7_sound ValidSerializedInput.parseStrict7_ok 7
+strict_prefix_rule bindStrict8 Input.parseStrict8 Input.parseStrict8_sound ValidSerializedInput.parseStrict8_ok 8
+
+private structure PrefixInput where
+  valid : Expr
+  input : Expr
+  specs : Expr
+  count : Expr
+
+-- Associating binds can turn a tuple matcher into projections of the parsed tuple.
+private partial def prefixProject (e : Expr) : Expr := Id.run do
+  let e := e.headBeta.consumeMData
+  let (i, pair) ← match e with
+    | .proj ``Prod i pair => pure (i, pair)
+    | _ =>
+      if e.isAppOfArity ``Prod.fst 3 then pure (0, e.appArg!)
+      else if e.isAppOfArity ``Prod.snd 3 then pure (1, e.appArg!)
+      else return e
+  let pair := prefixProject pair
+  if pair.isAppOfArity ``Prod.mk 4 then return prefixProject (pair.getArg! (2 + i))
+  return e
+
+private def PrefixInput.slot (p : PrefixInput) (addr : Expr) : Option Nat := do
+  let addr := prefixProject addr
+  guard (addr.isAppOfArity ``accPtr 3 && addr.getArg! 0 == p.input && addr.getArg! 1 == p.specs)
+  let i := addr.appArg!
+  let .lit (.natVal i) := if i.isAppOfArity ``OfNat.ofNat 3 then i.getArg! 1 else i | none
+  some i
+
+private def PrefixInput.tag (p : PrefixInput) (name : String) (addr : Expr) : Name :=
+  (p.slot addr).elim (Name.mkSimple name) (slotName name)
+
+private def PrefixInput.projectedSlot (p : PrefixInput) (project : Name) (args : Array Expr) : Option Nat :=
+  args.findSome? fun addr =>
+    let addr := prefixProject addr
+    if addr.isAppOfArity project 1 then p.slot addr.appArg! else none
+
+private def andPart (proof : Expr) (right := false) : MetaM Expr := do
+  let ty ← inferType proof
+  unless ty.isAppOfArity ``And 2 do throwError "expected a conjunction in prefix proof"
+  return mkAppN (mkConst (if right then ``And.right else ``And.left)) (ty.getAppArgs.push proof)
+
+private def prefixFact (name : Name) (proof : Expr) : MetaM Hypothesis :=
+  return { userName := name, type := ← inferType proof, value := proof }
+
+private def prefixCheck (p : PrefixInput) (op : Expr) : Option (Name × List Name) := do
+  let (rule, tags, project) ← op.getAppFn.constName?.bind accountGuardRule
+  if let some project := project then
+    let slot := p.projectedSlot project (op.getAppArgs.extract 0 2)
+    return (rule, [slot.elim `h_guard (slotName "h_own")])
+  return (rule, tags.map (p.tag · (op.getArg! 0)))
+
+private def prefixRead (p : PrefixInput) (op s : Expr) : MetaM (Option (Expr × Name)) := do
+  let some head := op.getAppFn.constName? | return none
+  let some (rule, tag, project) := accountReadRule head | return none
+  let args := op.getAppArgs
+  let some slot := project.elim (p.slot args[0]!) (p.projectedSlot · args) | return none
+  if head == ``loadU32 || head == ``AccountView.readDataU32 then
+    if (← getUInt64Value? args[1]!) == some 0 then
+      let rule := if head == ``loadU32 then ``magicLoad_eq else ``magicRead_eq
+      return some (mkApp2 (mkConst rule) args[0]! s, slotName tag slot)
+  return some (← accountReadStep head rule args s, slotName tag slot)
+
+private def prefixCondition (cond proof : Expr) : MetaM Expr := do
+  if cond.isAppOfArity ``decide 2 then return mkAppN (mkConst ``of_decide_eq_true) (cond.getAppArgs.push proof)
+  if cond.isAppOf ``BEq.beq then return ← try mkAppM ``eq_of_beq #[proof] catch _ => pure proof
+  if cond.isAppOf ``bne then return ← try mkAppM ``prefixNeOfBne #[proof] catch _ => pure proof
+  return proof
+
+private partial def peelPrefixTail (p : PrefixInput) (run : Expr) (facts : Array Hypothesis)
+    (bound : Option (Nat × Expr)) (reads : ExprMap Name := {}) : MetaM (Expr × Array Hypothesis) :=
+    withIncRecDepth do
+  let (action, s, _) ← runParts run
+  let some (op, _) := bindParts? action | do
+    if action.isAppOf ``SolanaM.require || (prefixCheck p action).isSome then
+      return ← peelPrefixTail p (← mkAppM ``SymExec.step_terminal #[run]) facts bound reads
+    return (run, facts)
+  let op ← normalize op
+  if op.isAppOf ``AccountView.nextCursor then
+    let some i := p.slot op.appArg! | throwError "nextCursor requires a canonical parsed slot"
+    let some (k, count) := bound | throwError "svm_peel_prefix needs a literal account count guard before nextCursor"
+    unless i < k do throwError "the account count guard does not cover cursor {i}"
+    let len := mkApp2 (mkConst ``List.length [Level.zero]) (mkConst ``SerializedAccSpec) p.specs
+    let index := mkAppN (mkConst ``prefixIndex)
+      #[mkNatLit i, mkNatLit k, len, ← mkEqRefl (mkConst ``Bool.true), count]
+    let next := mkNatLit (i + 1)
+    let tail ← mkAppM ``bindPrefixCursor #[p.valid, index, next, ← mkEqRefl next, run]
+    return ← peelPrefixTail p tail facts bound reads
+  if let some (rule, tags) := prefixCheck p op then
+    let both ← mkAppM rule #[run]
+    let mut rest ← andPart both
+    let mut facts := facts
+    for tag in tags.dropLast do
+      facts := facts.push (← prefixFact tag (← andPart rest))
+      rest ← andPart rest true
+    facts := facts.push (← prefixFact tags.getLast! rest)
+    return ← peelPrefixTail p (← andPart both true) facts bound reads
+  if let some (step, tag) ← prefixRead p op s then
+    let (_, _, out) ← runParts step
+    return ← peelPrefixTail p (← mkAppM ``bindKnown #[step, run]) facts bound (reads.insert (out.getArg! 1) tag)
+  if op.isAppOf ``SolanaM.require then
+    let cond := op.getArg! 0
+    let both ← mkAppM ``SymExec.step_require #[run]
+    let fact ← prefixCondition cond (← andPart both)
+    let ty ← inferType fact
+    let mut facts := facts
+    let mut bound := bound
+    if ty.isAppOfArity ``LE.le 4 || ty.isAppOfArity ``GE.ge 4 then
+      let (lo, hi) := if ty.isAppOf ``LE.le then (ty.getArg! 2, ty.getArg! 3) else (ty.getArg! 3, ty.getArg! 2)
+      if hi == p.count then
+        if let some k ← getUInt64Value? lo then
+          let n := mkNatLit k.toNat
+          let count ← mkAppM ``prefixCount #[p.valid, fact, n, ← mkEqRefl n]
+          facts := facts.push (← prefixFact `h_count count)
+          if bound.all (·.1 < k.toNat) then bound := some (k.toNat, count)
+          return ← peelPrefixTail p (← andPart both true) facts bound reads
+    let name := (cond.find? (reads.contains ·)).bind (reads.get? ·) |>.getD `h_guard
+    return ← peelPrefixTail p (← andPart both true) (facts.push (← prefixFact name fact)) bound reads
+  return (run, facts)
+
+private def peelPrefix (runId envId : Ident) : TacticM Unit := withMainContext do
+  let source := mkFVar (← getFVarId envId)
+  let ty ← whnfR (← inferType source)
+  let valid ← if ty.isAppOf ``TxSlotBundle then mkAppM ``TxSlotBundle.validInput #[source] else validity envId
+  let ty ← inferType valid
+  let specs := ty.getArg! 2
+  let len ← mkAppM ``List.length #[specs]
+  let p : PrefixInput := ⟨valid, ty.getArg! 1, specs, mkApp (mkConst ``UInt64.ofNat) len⟩
+  let old ← getFVarId runId
+  let run := mkFVar old
+  let (action, _, _) ← runParts run
+  let action ← if (bindParts? action).isSome then pure action else normalize (← unfoldDefinition action)
+  let some (parser, _) := bindParts? action | throwError "expected a bound instruction parser"
+  let (tail, facts, bound) ← if parser.isAppOf ``Input.parseIxOnly then
+    let chain ← mkAppM ``AccountCursorChain.of_valid #[valid]
+    let step ← mkAppM ``AccountCursorChain.parse #[chain]
+    pure (← mkAppM ``bindKnown #[step, run], #[], none)
+  else
+    let (n, rule) ← match parser.getAppFn.constName? with
+      | some ``Input.parseStrict3 => pure (3, ``bindStrict3)
+      | some ``Input.parseStrict4 => pure (4, ``bindStrict4)
+      | some ``Input.parseStrict5 => pure (5, ``bindStrict5)
+      | some ``Input.parseStrict6 => pure (6, ``bindStrict6)
+      | some ``Input.parseStrict7 => pure (7, ``bindStrict7)
+      | some ``Input.parseStrict8 => pure (8, ``bindStrict8)
+      | _ => throwError "expected Input.parseIxOnly or Input.parseStrict3 through Input.parseStrict8"
+    let both ← mkAppM rule #[valid, run]
+    let parsed ← andPart both
+    let count ← andPart parsed
+    let mut facts := #[← prefixFact `h_count count]
+    let mut markers ← andPart parsed true
+    for i in [:n - 1] do
+      facts := facts.push (← prefixFact (slotName "h_nd" i) (← andPart markers))
+      markers ← andPart markers true
+    facts := facts.push (← prefixFact (slotName "h_nd" (n - 1)) markers)
+    pure (← andPart both true, facts, some (n, count))
+  let (tail, facts) ← peelPrefixTail p tail facts bound
+  let (action, s, out) ← runParts tail
+  let mut used := (← getLCtx).foldl (fun (names : NameSet) decl => names.insert decl.userName) {}
+  let mut suffixes : Std.HashMap Name Nat := {}
+  let mut named := #[]
+  for fact in facts do
+    let mut suffix := suffixes.getD fact.userName 0
+    let mut name := fact.userName
+    if suffix != 0 then name := name.appendIndexAfter suffix
+    while used.contains name do
+      suffix := suffix + 1
+      name := fact.userName.appendIndexAfter suffix
+    used := used.insert name
+    suffixes := suffixes.insert fact.userName (suffix + 1)
+    named := named.push { fact with userName := name }
+  let residual := { userName := runId.getId, type := ← mkEq (mkApp action s) out, value := tail }
+  let (_, g) ← (← getMainGoal).assertHypotheses (named.push residual)
+  replaceMainGoal [← g.tryClear old]
+
+/-- Peel a straight-line account prefix from a successful run. Accepts a `ValidSerializedInput`,
+`TxSlotBundle`, `TxEnv`, or `AgaveTxEnv`. Canonical cursors come from the full serialized input,
+and non-duplicate facts come from the handler's checks. The run hypothesis becomes the residual execution. -/
+elab "svm_peel_prefix " run:ident " with " env:ident : tactic => focus do
+  withoutRecover (peelPrefix run env)
 
 /-- The five words written by the C ABI instruction builder. -/
 structure CpiInstructionHeader (s : SvmState) (ip pk mp nm dp dl : Ptr) : Prop where
@@ -585,6 +828,89 @@ elab_rules : tactic
           | svm_agave_close))
 
 namespace SelfTest
+
+private def prefixMetas : List TxAccMeta :=
+  let key (i : UInt64) : Pubkey := ⟨i, 0, 0, 0⟩
+  TxBuilderAuto.mkMetas
+    [(key 1, false), (key 2, true), (key 3, true), (key 4, false),
+     (key 5, true), (key 6, false), (key 7, false), (key 8, true),
+     (key 1, false), (key 3, false), (key 4, false), (key 3, false)]
+
+private def updateReserve (reserve : AccountView) (ix : ByteSlice) : SolanaM Unit := do
+  SolanaM.require (9 ≤ ix.len) Err.invalidInstructionData
+  let amount ← loadU64 ix.ptr 1
+  let _ ← addU64At (AccountView.dataPtr reserve) 8 amount
+
+private def checkedPrefix (input : Ptr) : SolanaM Unit := do
+  let (n, authority, ix, pid) ← Input.parseIxOnly input
+  SolanaM.require (n >= 8) Err.notEnoughAccountKeys
+  let market ← AccountView.nextCursor authority
+  let position ← AccountView.nextCursor market
+  let oracle ← AccountView.nextCursor position
+  let fees ← AccountView.nextCursor oracle
+  let config ← AccountView.nextCursor fees
+  let matcher ← AccountView.nextCursor config
+  let reserve ← AccountView.nextCursor matcher
+  AccountView.requireNonDup authority
+  AccountView.requireNonDup market
+  AccountView.requireNonDup position
+  AccountView.requireNonDup oracle
+  AccountView.requireNonDup fees
+  AccountView.requireNonDup config
+  AccountView.requireNonDup matcher
+  AccountView.requireNonDup reserve
+  SolanaM.require (← AccountView.isSigner authority) Err.missingRequiredSignature
+  SolanaM.require (← AccountView.isWritable market) Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr market) pid) Err.illegalOwner
+  SolanaM.require ((← AccountView.dataLen market) == 64) Err.invalidAccountData
+  SolanaM.require ((← loadU32 (AccountView.dataPtr market)) == 0x4D41524B) Err.invalidAccountData
+  checkWritable position
+  checkOwnedMagic position pid 48 0x504F534E
+  checkMagic oracle 0x4F52434C
+  checkWritable fees
+  checkOwnedMagic fees pid 24 0x46454553
+  checkOwnedMagic config pid 32 0x434F4E46
+  requireKeyEq (AccountView.ownerPtr matcher) pid Err.illegalOwner
+  checkWritable reserve
+  checkOwnedMagic reserve pid 32 0x52535645
+  updateReserve reserve ix
+
+local elab "check_prefix_budget " decl:command : command => do
+  let start ← IO.getNumHeartbeats
+  Command.withScope (fun scope => { scope with opts := Elab.async.set scope.opts false }) do
+    Command.elabCommand decl
+  let used := (← IO.getNumHeartbeats) - start
+  if used ≥ 5000 * 1000 then
+    throwError "12-account prefix theorem used {used / 1000} heartbeats (limit 5000)"
+  logInfo m!"12-account prefix theorem with four duplicate suffix slots: {used / 1000} heartbeats"
+
+check_prefix_budget
+private theorem checkedPrefix_sound {c : Chain} {sg : List Pubkey} {len : UInt64} {s t : SvmState}
+    (valid : ValidSerializedInput s ACC_MEM_LO (txAccSpecs c prefixMetas sg) len)
+    (run : checkedPrefix ACC_MEM_LO s = .ok () t) :
+    let specs := txAccSpecs c prefixMetas sg
+    let slot := accPtr ACC_MEM_LO specs
+    let ixPtr := afterAccsPtr ACC_MEM_LO specs + 8
+    updateReserve (slot 7) ⟨ixPtr, len⟩ s = .ok () t ∧ 8 ≤ specs.length ∧
+    s.mem (slot 7) = ABI.nonDupMarker ∧ s.readU8 (slot 0 + ABI.accIsSignerOffset) ≠ 0 ∧
+    s.readU8 (slot 1 + ABI.accIsWritableOffset) ≠ 0 ∧
+    readPubkey s (AccountView.ownerPtr (slot 1)) = readPubkey s (ixPtr + len) ∧
+    s.readU64 (slot 1 + ABI.accDataLenOffset) = 64 ∧
+    s.readU32 (AccountView.dataPtr (slot 1)) = 0x4D41524B ∧
+    s.readU32 (AccountView.dataPtr (slot 7)) = 0x52535645 := by
+  svm_peel_prefix run with valid
+  exact ⟨run, h_count, h_nd_7, h_sig_0, h_wr_1, h_own_1, h_len_1, h_magic_1, h_magic_7⟩
+
+private theorem strictPrefix_sound {c : Chain} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey}
+    (b : TxSlotBundle c prefixMetas sg ix pid 8) {t : SvmState} {last : Ptr}
+    (run : (do
+      let (_, _, _, _, _, _, _, reserve, _, _) ← Input.parseStrict8 ACC_MEM_LO
+      checkWritable reserve
+      pure reserve) b.sPre = .ok last t) :
+    last = b.slotPtr 7 ∧ b.sPre.mem (b.slotPtr 7) = ABI.nonDupMarker ∧
+      b.sPre.readU8 (b.slotPtr 7 + ABI.accIsWritableOffset) ≠ 0 := by
+  svm_peel_prefix run with b
+  exact ⟨((pure_ok_iff ..).mp run).1, h_nd_7, h_wr_7⟩
 
 private def forwardInstruction (input : Ptr) : SolanaM Unit := do
   let (count, config, ix, pid) ← Input.parseIxOnly input

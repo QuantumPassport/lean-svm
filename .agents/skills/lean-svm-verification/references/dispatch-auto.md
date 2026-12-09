@@ -52,6 +52,58 @@ writable keys. Its projections preserve exact committed readbacks and clean-key 
 
 ### Account prefixes
 
+`svm_peel_prefix run with valid` uses kernel proof applications to peel `parseIxOnly` with a
+literal minimum-account guard or `parseStrict3` through `parseStrict8`. It follows
+`AccountView.nextCursor` using the count bound, then peels SDK account guards and raw reads
+used by `SolanaM.require`. It exposes `h_count` over `specs.length` and slot-indexed facts
+`h_nd_i`, `h_sig_i`, `h_wr_i`, `h_own_i`, `h_len_i`, and `h_magic_i` for the checks that ran.
+The residual execution keeps the name `run` and uses canonical `accPtr` addresses at the original
+pre-state. Use `simp only [txAccSpecs_length]` to express a count in terms of the meta list.
+
+Pass a `ValidSerializedInput` proof or a `TxSlotBundle` when the transaction can contain duplicate
+suffix metas. For a fixed non-duplicate prefix, `mkStrictBundle` takes `AgaveTxBounds`, a minimum
+meta count, and non-duplicate proofs for the prefix's `Fin k` indices. The parser locates
+instruction data and the program ID after the full meta list, including duplicate stubs and any
+other suffix slots. The tactic also accepts `TxEnv` and `AgaveTxEnv` for globally distinct metas.
+
+```lean
+#check @mkStrictBundle
+#check @TxSlotBundle.validInput
+#check @nonDup_of_marker_on_validInput
+
+example {c : Chain} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey}
+    {authority vault receipt : TxAccMeta} {extras : List TxAccMeta}
+    (b : TxSlotBundle c ([authority, vault, receipt, authority] ++ extras) sg ix pid 3)
+    {t : SvmState} {out : LeanSVM.ByteSlice}
+    (run : (do
+      let (user, record, _, data, program) ← Input.parseStrict3 ACC_MEM_LO
+      checkSigner user
+      checkOwnedMagic record program 16 42
+      pure data) b.sPre = .ok out t) :
+    out.ptr = afterAccsPtr ACC_MEM_LO b.specs + 8 ∧ b.sPre.mem (b.slotPtr 0) = ABI.nonDupMarker ∧
+    b.sPre.readU64 (b.slotPtr 1 + ABI.accDataLenOffset) = 16 := by
+  svm_peel_prefix run with b
+  exact ⟨congrArg LeanSVM.ByteSlice.ptr ((pure_ok_iff ..).mp run).1, h_nd_0, h_len_1⟩
+
+example {s t : SvmState} {input : Ptr} {specs : List SerializedAccSpec} {len : UInt64}
+    (valid : ValidSerializedInput s input specs len) {last : AccountView}
+    (run : (do
+      let (n, first, _, _) ← Input.parseIxOnly input
+      SolanaM.require (n >= 2) Err.notEnoughAccountKeys
+      let next ← AccountView.nextCursor first
+      AccountView.requireNonDup first
+      AccountView.requireNonDup next
+      SolanaM.require (← AccountView.isWritable next) Err.invalidAccountData
+      pure next) s = .ok last t) :
+    last = accPtr input specs 1 ∧ s.mem (accPtr input specs 1) = ABI.nonDupMarker ∧
+      s.readU8 (accPtr input specs 1 + ABI.accIsWritableOffset) ≠ 0 := by
+  svm_peel_prefix run with valid
+  exact ⟨((pure_ok_iff ..).mp run).1, h_nd_1, h_wr_1⟩
+```
+
+The prefix benchmark checks eight distinct accounts in a twelve-meta transaction with four
+duplicate suffix slots. It enforces a proof budget below 5,000 heartbeats.
+
 `svm_peel_accounts` replaces the successful-run hypothesis with the remaining execution.
 It handles `parseIxOnly` and `parseStrict3` through `parseStrict8`, cursor steps, and SDK
 account guards. Cursor facts are named `h_acc_0`, `h_acc_1`, and so on. Successful non-dup,

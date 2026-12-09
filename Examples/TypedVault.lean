@@ -69,6 +69,27 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     else if op == 2 then processWithdraw vp rp uk amount
     else SolanaM.fail Err.invalidInstructionData
 
+/-- A successful vault instruction checked the three leading accounts. The serialized transaction
+may contain additional metas, including duplicates of these accounts. -/
+theorem entrypoint_account_prefix {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {s t : SvmState}
+    (valid : ValidSerializedInput s ACC_MEM_LO (txAccSpecs c metas signers) (UInt64.ofNat ix.size))
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let specs := txAccSpecs c metas signers
+    let slot := accPtr ACC_MEM_LO specs
+    let pid := afterAccsPtr ACC_MEM_LO specs + 8 + UInt64.ofNat ix.size
+    3 ≤ metas.length ∧
+    s.mem (slot 0) = ABI.nonDupMarker ∧ s.mem (slot 1) = ABI.nonDupMarker ∧ s.mem (slot 2) = ABI.nonDupMarker ∧
+    s.readU8 (slot 0 + ABI.accIsSignerOffset) ≠ 0 ∧
+    s.readU8 (slot 1 + ABI.accIsWritableOffset) ≠ 0 ∧ s.readU8 (slot 2 + ABI.accIsWritableOffset) ≠ 0 ∧
+    accOwner s (slot 1) = readPubkey s pid ∧ accOwner s (slot 2) = readPubkey s pid ∧
+    s.readU64 (slot 1 + ABI.accDataLenOffset) = VaultState.size ∧
+    s.readU64 (slot 2 + ABI.accDataLenOffset) = UserReceipt.size := by
+  simp only [entrypoint, VaultAccs.unpack, unpack3, bind_assoc, pure_bind] at run
+  svm_peel_prefix run with valid
+  exact ⟨by simpa only [txAccSpecs_length] using h_count, h_nd_0, h_nd_1, h_nd_2,
+    h_sig_0, h_wr_1, h_wr_2, h_own_1, h_own_2, h_len_1, h_len_2⟩
+
 /-! ### 100% Byte-Free Pure-Record Verification (`0 sorry`, Zero Byte-Offset Arithmetic) -/
 
 theorem processInit_spec {vp rp uk : UInt64} {s s' : SvmState}

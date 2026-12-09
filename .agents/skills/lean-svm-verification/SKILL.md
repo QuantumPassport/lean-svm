@@ -296,9 +296,11 @@ check/fold, stride-mutation and forward-execution principles for `go (i n : UInt
 See [§30. LoopAuto](references/loop-auto.md) for checked examples.
 
 **C13. Transaction environments and handler wiring.** Bundle exact serialized preconditions
-with `TxEnv` and add commit geometry with `AgaveTxEnv`. Use `svm_peel_accounts` for cursor
-and guard facts, `svm_peel_cpi` for decoded calls and writeback frames, and
-`svm_wire_handler` for a successful entrypoint and its Agave commit.
+with `TxEnv` and add commit geometry with `AgaveTxEnv`. Use `svm_peel_prefix run with valid`
+for fast kernel proof construction over account parsers, cursors, and guards. A
+`ValidSerializedInput` proof or a prefix `TxSlotBundle` supports duplicate suffix metas.
+Use `svm_peel_accounts` for named cursor equalities, `svm_peel_cpi` for decoded calls and
+writeback frames, and `svm_wire_handler` for a successful entrypoint and its Agave commit.
 See [§29. TxEnv and DispatchAuto](references/dispatch-auto.md) for checked examples.
 
 **C14. Whole-struct `svm_struct` lemmas.** Every `svm_struct S` also generates `S.read_congr`,
