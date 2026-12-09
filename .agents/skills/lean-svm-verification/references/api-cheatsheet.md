@@ -101,7 +101,7 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 
 ---
 
-> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`). §14 `MathAuto`, §15 `Hygiene` and §16 `FrameAuto` need explicit `import LeanSVM.Verify.MathAuto` / `import LeanSVM.Verify.Hygiene` / `import LeanSVM.Verify.FrameAuto`. Files: `LeanSVM/Verify/<Module>.lean`.
+> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, and §18 `ExecAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
 
 ## 8. `TypedStruct` — `svm_struct`
 
@@ -245,3 +245,16 @@ Standalone import (not in `import LeanSVM.Verify`); imports `TxCommitFrame` + `H
 | `writeTransferExtraAccount`, `splTransferCheckedWithExtra` | Forward up to 32 resolved trailing metas with explicit CPI privileges. The authority can use a transaction signature or one PDA signer group. |
 
 `Examples.TypedTransferHook.SetConfigAccounts` takes the signer, the mint, the writable validation PDA, and the System Program. For initialization, fund the PDA to rent exemption and sign with the mint authority. The instruction data is `SET_CONFIG_DISCRIMINATOR`, maximum transfer as a little-endian `u64`, then a pause byte. The stored authority signs subsequent updates.
+
+## 18. `ExecAuto` (`import LeanSVM.Verify.ExecAuto`)
+
+Standalone import (forward dual of `SvmPeel`); namespace `LeanSVM.Verify.ExecAuto`.
+
+| Symbol | Purpose |
+|---|---|
+| `ExecOk m s P`, `ExecOk.{of_eq,pure,bind,bind_of_eq,congr,mono,ite_true,ite_false,ite,dite,require,of_pureOp,forRange}` | Forward totality + postcondition (`∃ r s', m s = .ok r s' ∧ P r s'`) and compositional rules. |
+| `ExecFramed m s W P`, `ExecFramed.{toExecOk,of_eq,of_writesWithin,pure,mono,bind,weaken,bind_union,of_pureOp,require,ite,stackRoom}` | Forward totality threading `MemStackOr s s' W` and `s'.stackSp = s.stackSp` (plus `StackRoom` preservation). |
+| `exec_{rawLoad,load,rawStore,store}U{8,16,32,64}`, `exec_{load,store}Pubkey`, `exec_pubkeyCopy`, `exec_zeroWords` | Primitive memory forward execution with exact value, `MemStackOr` write span, `stackSp`, and readback. |
+| `exec_checked{Add,Sub,Mul}64`, `exec_{add,sub}U64At`, `exec_mulDiv64`, `exec_mulDiv64Ceil` | Exact arithmetic forward execution (`toNat`, floor/ceil sandwich, `StackRoom` budget). |
+| `exec_forRange`, `exec_forU64`, `exec_forRange_budgeted`, `exec_forU64_budgeted`, `exec_readStruct`, `exec_writeField` | Bounded forward loop induction and typed struct forward read/write. |
+| `svm_step`, `svm_exec` | Tactics advancing an `ExecOk` (or equivalent `∃ r s', … = .ok r s' ∧ …`) goal by one or all straight-line monadic steps. |
