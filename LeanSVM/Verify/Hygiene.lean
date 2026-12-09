@@ -42,6 +42,31 @@ private def unfoldProp? (e : Expr) (fuel : Nat) (seen : Std.HashSet Name) :
 private def relates (fv : FVarId) (lhs rhs : Expr) : Bool :=
   lhs != rhs && (containsFVar fv lhs || containsFVar fv rhs)
 
+/-- `∀ fv, atom` is closed by `simp`: the relation is tautological/degenerate in the witness
+    (`x = x`, `0 * x = 0`, `x ≤ x`, ...) and so never actually pins `fv` down. -/
+private def trivialInWitness (fv : FVarId) (atom : Expr) : MetaM Bool := do
+  -- Tightly heartbeat-bounded: a timeout just means "not provably trivial".
+  let hb ← IO.getNumHeartbeats
+  withTheReader Core.Context
+      (fun c => { c with initHeartbeats := hb, maxHeartbeats := 20000 * 1000 }) do
+    tryCatchRuntimeEx
+      (do
+        let goalTy ← mkForallFVars #[.fvar fv] atom
+        let g ← mkFreshExprMVar goalTy
+        let ctx ← Simp.mkContext { maxSteps := 2000 } (simpTheorems := #[← getSimpTheorems])
+        let (r, _) ← simpTarget g.mvarId! ctx
+        return r.isNone)
+      (fun _ => return false)
+
+/-- Boolean disequality/negation (`x != c`, `!b`, `decide (x ≠ c)`) never constrains a witness. -/
+private def isNegBool (e : Expr) : Bool :=
+  match e.getAppFn with
+  | .const c _ =>
+    c == ``bne || c == ``not ||
+      (c == ``Decidable.decide && e.getAppNumArgs == 2 &&
+        (e.getAppArgs[0]!.isAppOf ``Not || e.getAppArgs[0]!.isAppOf ``Ne))
+  | _ => false
+
 /-- A positive relation must constrain the witness on every disjunctive path. -/
 private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
     (fuel : Nat) (seen : Std.HashSet Name) : MetaM Bool := do
@@ -53,7 +78,9 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
     if !(← hasBindingConstraint fv p fuel seen) then return false
     hasBindingConstraint fv q fuel seen
   | .app (.app (.app (.const ``Eq _) _) lhs) rhs =>
-    return relates fv lhs rhs
+    if isNegBool lhs && rhs.isConstOf ``Bool.true then return false
+    if isNegBool rhs && lhs.isConstOf ``Bool.true then return false
+    return relates fv lhs rhs && !(← trivialInWitness fv e)
   | .app (.app (.app (.app (.app (.const ``Membership.mem _) _) _) _) collection) member =>
     return relates fv collection member
   | .app (.app (.const ``Iff _) lhs) rhs =>
@@ -64,7 +91,8 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
   | .app (.app (.app (.app (.const ``GE.ge _) _) _) lhs) rhs
   | .app (.app (.app (.app (.const ``GT.gt _) _) _) lhs) rhs =>
     return relates fv lhs rhs &&
-      (if containsFVar fv lhs then !lhs.isFVar || containsFVar fv rhs else !rhs.isFVar)
+      (if containsFVar fv lhs then !lhs.isFVar || containsFVar fv rhs else !rhs.isFVar) &&
+      !(← trivialInWitness fv e)
   | .app (.const ``Not _) _ | .app (.app (.app (.const ``Ne _) _) _) _ => return false
   | .forallE n dom body bi =>
     -- A bounded universal can constrain a collection by imposing a property on its members.
@@ -72,6 +100,9 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
       let args := dom.getAppArgs
       if containsFVar fv args[3]! && (body.find? (· == args[4]!)).isSome then
         return true
+    -- Implication `P → Q` (non-dependent Prop premise): the witness may be vacuously chosen to
+    -- falsify `P`, so occurrences inside either side never count as constraining it.
+    if !body.hasLooseBVar 0 && (← isProp dom) then return false
     withLocalDecl n bi dom fun x => hasBindingConstraint fv (body.instantiate1 x) fuel seen
   | .app (.app (.const ``Exists _) dom) p =>
     withLocalDeclD `witness dom fun x =>
@@ -125,7 +156,7 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
 /-- Audit every `thmInfo` constant (public AND private) whose user name starts with `nsPrefix`
     for vacuous/unused existentials AND non-standard axioms (outside `[propext, Classical.choice, Quot.sound]`).
     Throws an error if any violation is found. -/
-def auditNamespace (nsPrefix : String) : MetaM Unit := do
+def auditNamespace (nsPrefix : String) (allowEmpty : Bool := false) : MetaM Unit := do
   let env ← getEnv
   let allowed : Std.HashSet Name := Std.HashSet.ofList [`propext, `Classical.choice, `Quot.sound]
   let mut checked : Nat := 0
@@ -138,8 +169,13 @@ def auditNamespace (nsPrefix : String) : MetaM Unit := do
         let extra := (← collectAxioms n).toList.filter (!allowed.contains ·)
         if !extra.isEmpty then
           issues := issues.push s!"{n}: DISALLOWED AXIOMS {extra}"
-        let w ← scanExpr userName val.type
+        -- Fresh heartbeat budget per theorem: the audit is cumulative over thousands of theorems.
+        let hb ← IO.getNumHeartbeats
+        let w ← withTheReader Core.Context (fun c => { c with initHeartbeats := hb })
+          (scanExpr userName val.type)
         issues := issues ++ w
+  if checked == 0 && !allowEmpty then
+    throwError s!"Statement hygiene audit: 0 theorems matched prefix `{nsPrefix}` (stale/empty namespace? pass allowEmpty := true to silence)."
   if !issues.isEmpty then
     throwError ("Statement hygiene / axiom audit FAILED:\n" ++ String.intercalate "\n" issues.toList)
   IO.println s!"[Hygiene & Axiom Audit PASSED] {checked} theorems under `{nsPrefix}`: 0 unconstrained existentials, strictly [propext, Classical.choice, Quot.sound]."
@@ -392,5 +428,54 @@ def auditWitnessStructures (nsPrefix : String) (structNames : List Name)
   if !issues.isEmpty then
     throwError ("Witness-structure field-linkage audit FAILED:\n" ++ String.intercalate "\n" issues.toList)
   IO.println s!"[Witness-Structure Audit PASSED] {checked} theorems under `{nsPrefix}` checked against {structNames}: 0 unlinked witness fields."
+
+/-! ### 3. Unit tests for `scanExpr` / `auditNamespace` (run at build time) -/
+
+section Tests
+open Lean Elab Command Term
+
+private def scanStx (stx : Syntax) : TermElabM (Array String) := do
+  let e ← elabTerm stx (some (mkSort Level.zero))
+  synthesizeSyntheticMVarsNoPostponing
+  scanExpr `hygieneTest (← instantiateMVars e)
+
+private def expectRejected (label : String) (stx : Syntax) : TermElabM Unit := do
+  if (← scanStx stx).isEmpty then throwError "Hygiene REGRESSION: `{label}` was accepted but is vacuous"
+
+private def expectAccepted (label : String) (stx : Syntax) : TermElabM Unit := do
+  let w ← scanStx stx
+  unless w.isEmpty do throwError "Hygiene FALSE POSITIVE on `{label}`: {w}"
+
+#eval show CommandElabM Unit from liftTermElabM do
+  -- REJECTS
+  expectRejected "impl-guarded UInt64" (← `(∃ x : UInt64, x ≥ 10 → x ≥ 5))
+  expectRejected "bne" (← `(∃ x : Nat, x != 0))
+  expectRejected "ne" (← `(∃ x : Nat, x ≠ 0))
+  expectRejected "0*x=0" (← `(∃ x : Nat, 0 * x = 0))
+  expectRejected "x=x" (← `(∃ x : Nat, x = x))
+  expectRejected "x≤x" (← `(∃ x : Nat, x ≤ x))
+  expectRejected "True" (← `(∃ _x : Nat, True))
+  expectRejected "toNat guard" (← `(∃ mkt : UInt64, mkt.toNat ≥ 100 → True))
+  expectRejected "SpanValid guard"
+    (← `(∀ (SpanValid : Nat → Nat → Prop) (dataPtr : Nat → Nat) (sz : Nat),
+          ∃ mkt : Nat, SpanValid (dataPtr mkt) sz → sz = dataPtr mkt))
+  expectRejected "impl then eq" (← `(∀ p : Prop, ∃ x : Nat, p → x = 5))
+  -- ACCEPTS
+  expectAccepted "bound existential"
+    (← `(∀ (f : Nat → Nat → Option Nat) (SpanValid : Nat → Nat → Prop) (input s sz : Nat),
+          ∃ mkt, f input s = some mkt ∧ (SpanValid mkt sz → sz = 0)))
+  expectAccepted "eq pin" (← `(∃ x : Nat, x = 5))
+  expectAccepted "eq pin rhs expr" (← `(∀ n : Nat, ∃ x : Nat, x = n + 1 ∧ (n > 0 → x > 1)))
+  expectAccepted "strict bound" (← `(∀ n : Nat, ∃ x : Nat, x * 2 < n))
+  expectAccepted "bounded forall"
+    (← `(∀ n : Nat, ∃ xs : List Nat, xs.length = n ∧ ∀ y ∈ xs, y = 0))
+
+#eval show CommandElabM Unit from liftTermElabM do
+  let r ← try auditNamespace "LeanSVM.Verify.Hygiene.NoSuchNamespace."; pure false
+    catch _ => pure true
+  unless r do throwError "auditNamespace must reject an empty namespace prefix"
+  auditNamespace "LeanSVM.Verify.Hygiene.NoSuchNamespace." (allowEmpty := true)
+
+end Tests
 
 end LeanSVM.Verify.Hygiene
