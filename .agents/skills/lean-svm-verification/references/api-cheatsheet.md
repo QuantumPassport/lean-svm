@@ -446,6 +446,21 @@ open LeanSVM.Verify.TxForward LeanSVM.Verify.SymExec
 #check svmCloseMem
 ```
 
+**v3 `svm_frame_close` / `svm_close_mem` goal shapes** (all over local `s₁ = s.writeU64 …`, `SymFrame`,
+`MemStackOr`, `pubkeyCopy … = .ok () t` hypotheses; test: `storeChain_*` in `SymExec.lean`):
+  1. State fields: `s'.f = s.f` or `s.f = s'.f` for every `SvmState` field but `mem` (`slot`, `logs`,
+     `rent`, `cpiTrace`, …) along writes and `pubkeyCopy`; `stackSp` falls back to the stack bounds
+     (`SymFrame` is only `≤`, so a `SymFrame`-only chain proves `slot` but not `stackSp`).
+  2. Pointwise memory: `s'.mem x = s.mem x` (either side) when every edge footprint misses `x`; give
+     `¬ inSpan p n x`, `x.toNat < p.toNat ∨ …`, `s.stackSp.toNat ≤ x.toNat`, `SpanValid` as hypotheses.
+  3. Readback across later disjoint writes: `readU8/16/32/64`, `readI64` (`v.toUInt64` or plain value),
+     `readPubkey` after `writeU*`/`writePubkey`/`storeU*`; `readPubkey s' dst = readPubkey s src` from
+     `pubkeyCopy dst src` (needs `spansDisjoint dst 32 src 32`); later overlapping writes are refused.
+  4. `WritesWithin P m` for `m` built from `storeU*`, `rawStoreU*`, `addU64At`, `subU64At`, `pubkeyCopy`,
+     `>>=`, `if`; `P` may be opaque with `hP : ∀ y, inSpan p n y → P y`. The state-relation forms
+     `MemStackOr s s' P` and `MemBelowSpOr s s' P` take the same `hP`, also under `∨` targets.
+  Pointer args must match syntactically (`p + 0`, not `p`); footprint proofs use `SpanValid`.
+
 ## 26. `AgaveAuto` (`import LeanSVM.Verify`)
 
 Open `LeanSVM.Verify.AgaveAuto`. Use `svm_agave_close` for routine serialization, slot geometry,

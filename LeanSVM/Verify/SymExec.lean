@@ -356,6 +356,15 @@ private theorem pubkeyCopy_effects {dst src : Ptr} {u : Unit} (h : pubkeyCopy ds
   cases h
   exact ⟨fun _ hx => mem_write4x64_of_not_wspan s _ _ _ _ hx, rfl, rfl⟩
 
+/-- `pubkeyCopy` changes nothing but the memory map. -/
+private theorem pubkeyCopy_state {dst src : Ptr} {u : Unit} (h : pubkeyCopy dst src s = .ok u s') :
+    s' = { s with mem := s'.mem } := by
+  cases u
+  unfold pubkeyCopy rawLoadU64 rawStoreU64 at h
+  simp only [Bind.bind, SolanaM.bind] at h
+  cases h
+  rfl
+
 private theorem pubkeyCopy_frame {dst src : Ptr} {u : Unit} (h : pubkeyCopy dst src s = .ok u s') :
     SymFrame (WSpan dst 32) s s' := by
   obtain ⟨hm, hsp, hslot⟩ := pubkeyCopy_effects h
@@ -2094,6 +2103,25 @@ theorem readPubkey_of_written {b : SvmState} {k : Pubkey} (hb : b = writePubkey 
     (hNW : p.toNat + 32 ≤ 2 ^ 64) (h : AccMemUnchanged b s' p 32) : readPubkey s' p = k := by
   rw [readPubkey_of_unch hNW h, hb, readPubkey_writePubkey_same a p k hNW]
 
+theorem readI64_of_unch (hNW : p.toNat + 8 ≤ 2 ^ 64) (h : AccMemUnchanged s s' p 8) :
+    s'.readI64 p = s.readI64 p := by
+  unfold SvmState.readI64; rw [readU64_of_unch hNW h]
+
+theorem readI64_of_written {b : SvmState} {v : UInt64} (hb : b = a.writeU64 p v)
+    (hNW : p.toNat + 8 ≤ 2 ^ 64) (h : AccMemUnchanged b s' p 8) : s'.readI64 p = v.toInt64 := by
+  unfold SvmState.readI64; rw [readU64_of_written hb hNW h]
+
+theorem readI64_of_written_i64 {b : SvmState} {v : Int64} (hb : b = a.writeU64 p v.toUInt64)
+    (hNW : p.toNat + 8 ≤ 2 ^ 64) (h : AccMemUnchanged b s' p 8) : s'.readI64 p = v := by
+  rw [readI64_of_written hb hNW h, Int64.toInt64_toUInt64]
+
+/-- A `pubkeyCopy` from a disjoint source reads the source back at the destination. -/
+theorem readPubkey_of_pubkeyCopy {dst src : Ptr} {t b : SvmState} (hD : spansDisjoint dst 32 src 32)
+    (hd : dst.toNat + 32 ≤ 2 ^ 64) (hs : src.toNat + 32 ≤ 2 ^ 64)
+    (hc : pubkeyCopy dst src t = .ok () b) (h : AccMemUnchanged b s' dst 32) :
+    readPubkey s' dst = readPubkey t src :=
+  readPubkey_of_written ((pubkeyCopy_ok_iff dst src t b hD hd hs).mp hc) hd h
+
 end FrameLemmas
 
 /-! ### 8. `svm_frame_close` -/
@@ -2316,29 +2344,74 @@ private def disjClose (arithmetic : Bool) : Nat → MVarId → FVarId → Tactic
           g.assign (← mkAppM ``inSpan_of_wspan_valid #[hv, mkFVar h]); return true
     if arithmetic then arithClose g else return false
 
+/-- Close the target from a local `∀ y, Q y → P y` when the goal is `P x`. -/
+private def viaHyp (g : MVarId) (h : FVarId) : TacticM Bool := g.withContext do
+  let tgt := (← instantiateMVars (← g.getType)).consumeMData
+  unless tgt.getAppFn.isFVar do return false
+  for d in ← getLCtx do
+    if d.isImplementationDetail then continue
+    unless (← instantiateMVars d.type).consumeMData.isForall do continue
+    let saved ← saveState
+    try
+      let mut ok := true
+      for g' in ← g.apply d.toExpr do
+        unless (← g'.assumptionCore) || (← disjClose false 128 g' h) || (← arithClose g') do
+          ok := false; break
+      if ok then return true
+      saved.restore
+    catch _ => saved.restore
+  return false
+
+/-- A target `A ∨ B ∨ P x` closed through a local `∀ y, Q y → P y`. -/
+private partial def orVia (g : MVarId) (h : FVarId) : TacticM Bool := g.withContext do
+  let t := (← instantiateMVars (← g.getType)).consumeMData
+  if t.isAppOfArity ``Or 2 then
+    let (l, r) := (t.getArg! 0, t.getArg! 1)
+    for (side, thm) in [(l, ``Or.inl), (r, ``Or.inr)] do
+      let saved ← saveState
+      let m ← mkFreshExprSyntheticOpaqueMVar side
+      if ← orVia m.mvarId! h then
+        g.assign (← mkAppOptM thm #[l, r, m]); return true
+      saved.restore
+    return false
+  viaHyp g h
+
+/-- Split `∨`-hypotheses and close every branch structurally or arithmetically. -/
+private def inclGo : Nat → MVarId → FVarId → TacticM Bool
+  | 0, _, _ => return false
+  | fuel + 1, g, h => g.withContext do
+    let t := (← instantiateMVars (← h.getType)).consumeMData
+    if t.isConstOf ``False then
+      g.assign (← mkFalseElim (← g.getType) (mkFVar h)); return true
+    if t.isAppOfArity ``Or 2 then
+      let subs ← g.cases h
+      for sg in subs do
+        let some (Expr.fvar f) := sg.fields[0]? | return false
+        let g' ← betaHyp sg.mvarId f
+        unless ← inclGo fuel g' f do return false
+      return true
+    if ← disjClose false 128 g h then return true
+    if ← orVia g h then return true
+    if ← arithClose g then return true
+    disjClose true 128 g h
+
 /-- Close `∀ x, R x → T x`. -/
 def inclClose (g : MVarId) : TacticM Bool := do
   let saved ← saveState
   try
     let (fvs, g) ← g.introN 2
     let g ← betaHyp g fvs[1]!
-    let rec go : Nat → MVarId → FVarId → TacticM Bool
-      | 0, _, _ => return false
-      | fuel + 1, g, h => g.withContext do
-        let t := (← instantiateMVars (← h.getType)).consumeMData
-        if t.isConstOf ``False then
-          g.assign (← mkFalseElim (← g.getType) (mkFVar h)); return true
-        if t.isAppOfArity ``Or 2 then
-          let subs ← g.cases h
-          for sg in subs do
-            let some (Expr.fvar f) := sg.fields[0]? | return false
-            let g' ← betaHyp sg.mvarId f
-            unless ← go fuel g' f do return false
-          return true
-        if ← disjClose false 128 g h then return true
-        if ← arithClose g then return true
-        disjClose true 128 g h
-    if ← go 32 g fvs[1]! then return true
+    if ← inclGo 32 g fvs[1]! then return true
+    saved.restore; return false
+  catch _ => saved.restore; return false
+
+/-- Close `¬ R x`: every branch of the footprint `R` misses `x`. -/
+def notClose (g : MVarId) : TacticM Bool := do
+  let saved ← saveState
+  try
+    let (fvs, g) ← g.introN 1
+    let g ← betaHyp g fvs[0]!
+    if ← inclGo 32 g fvs[0]! then return true
     saved.restore; return false
   catch _ => saved.restore; return false
 
@@ -2442,6 +2515,157 @@ def proveFrame (g : MVarId) (graph : Option (Array Edge) := none) : TacticM Unit
   throwError "svm_frame_close: no chain of `SymFrame`s from{indentExpr a}\nto{indentExpr b}\n\
     fits inside{indentExpr W}"
 
+/-! #### State fields, pointwise memory and write footprints -/
+
+/-- A state field `σ.f` (any `SvmState` projection except `mem`). -/
+private def fieldProj? (e : Expr) : MetaM (Option (Name × Expr)) := do
+  let e := e.consumeMData
+  let .app (.const c _) a := e | return none
+  unless c.getPrefix == ``SvmState && c != ``SvmState.mem do return none
+  unless (← getEnv).isProjectionFn c do return none
+  return some (c, a)
+
+/-- Edges of local facts that preserve the field `c`: `b.c = a.c`, with the proof in `mem`. -/
+def fieldEdges (c : Name) : MetaM (Array Edge) := do
+  let proj := mkConst c
+  let mut out := #[]
+  for d in ← getLCtx do
+    if d.isImplementationDetail then continue
+    let t := (← instantiateMVars d.type).consumeMData
+    if t.isAppOfArity ``SymFrame 3 then
+      if c == ``SvmState.slot then
+        out := out.push { src := t.getArg! 1, dst := t.getArg! 2, region := proj
+                          mem := ← mkAppM ``SymFrame.slotEq #[d.toExpr] }
+      continue
+    let mut pf := d.toExpr
+    let mut ty := t
+    if let some (_, _, fn, s, ok) := runParts? t then
+      if fn.isAppOfArity ``pubkeyCopy 2 && ok.isAppOfArity ``SvmStep.ok 3 then
+        pf ← mkAppM ``SymFrame.pubkeyCopy_state #[d.toExpr]
+        ty ← instantiateMVars (← inferType pf)
+      else if let some w ← writeEqOfRun? d.toExpr fn s ok then
+        pf := w; ty ← instantiateMVars (← inferType w)
+    let some (sty, b, rhs) := ty.eq? | continue
+    unless sty.isConstOf ``SvmState do continue
+    let v ← whnfD (mkApp proj rhs)
+    let a ← match v.consumeMData with
+      | .app (.const c' _) a => pure (if c' == c then some a else none)
+      | .proj _ _ a => pure (some a)
+      | _ => pure none
+    let some a := a | continue
+    unless ← isDefEq v (mkApp proj a) do continue
+    let eq ← mkExpectedTypeHint (← mkAppM ``congrArg #[proj, pf])
+      (← mkEq (mkApp proj b) (mkApp proj a))
+    out := out.push { src := a, dst := b, region := proj, mem := eq }
+  return out
+
+/-- `b.f = a.f` along field-preserving local facts; `stackSp` also uses the stack-pointer bounds. -/
+def proveField (g : MVarId) (c : Name) (a b : Expr) : TacticM Bool := g.withContext do
+  let proj := mkConst c
+  if a == b then g.assign (← mkEqRefl (mkApp proj a)); return true
+  for path in paths (← fieldEdges c) a b true do
+    let mut acc : Option Expr := none
+    for (e, fwd) in path do
+      let step ← if fwd then pure e.mem else mkEqSymm e.mem
+      acc ← match acc with
+        | none => pure (some step)
+        | some x => some <$> mkEqTrans step x
+    if let some pf := acc then
+      g.assign pf
+      return true
+  if c == ``SvmState.stackSp then
+    let m ← mkFreshExprSyntheticOpaqueMVar (← mkEq (← mkAppM ``UInt64.toNat #[mkApp proj b])
+      (← mkAppM ``UInt64.toNat #[mkApp proj a]))
+    if ← arithClose m.mvarId! then
+      let iff ← mkAppOptM ``UInt64.toNat_inj #[some (mkApp proj b), some (mkApp proj a)]
+      g.assign (← mkAppM ``Iff.mp #[iff, m])
+      return true
+  return false
+
+/-- `b.mem x = a.mem x` along local frames whose footprints miss `x`. -/
+def proveMemPoint (g : MVarId) (a b x : Expr) (graph : Option (Array Edge) := none) :
+    TacticM Bool := g.withContext do
+  let goal ← instantiateMVars (← g.getType)
+  if a == b then g.assign (← mkEqRefl goal.appFn!.appArg!); return true
+  for path in paths (← graph.getDM collectEdges) a b true do
+    let saved ← saveState
+    try
+      let mut acc : Option Expr := none
+      for (e, fwd) in path do
+        let step ← if fwd then pure e.mem else mkAppM ``memEq_symm #[e.mem]
+        acc ← match acc with
+          | none => pure (some step)
+          | some y => some <$> mkAppM ``memEq_trans #[y, step]
+      let some pf := acc | throwError "empty path"
+      let R := (← instantiateMVars (← inferType pf)).getArg! 2
+      let hn ← mkFreshExprSyntheticOpaqueMVar (mkNot (← Core.betaReduce (mkApp R x)))
+      unless ← notClose hn.mvarId! do throwError "footprint"
+      let pf := mkApp2 pf x hn
+      unless ← isDefEq (← inferType pf) goal do throwError "path mismatch"
+      g.assign pf
+      return true
+    catch _ => saved.restore
+  return false
+
+/-- `WritesWithin R m` for an action built from stores, `pubkeyCopy`, binds and branches. -/
+partial def proveWritesWithin (g : MVarId) : TacticM Bool := g.withContext do
+  let t := (← instantiateMVars (← g.getType)).consumeMData
+  unless t.isAppOfArity ``WritesWithin 3 do return false
+  if ← g.assumptionCore then return true
+  let (α, R, m) := (t.getArg! 0, t.getArg! 1, (t.getArg! 2).consumeMData.headBeta)
+  let sub (R' : Expr) : MetaM Expr := withLocalDeclD `x (mkConst ``UInt64) fun x => do
+    mkForallFVars #[x] (← mkArrow (← Core.betaReduce (mkApp R' x)) (← Core.betaReduce (mkApp R x)))
+  -- a leaf (lemma or local fact) with some footprint `R'`, weakened to `R`
+  let leaf (e : Expr) (concl : Expr) : TacticM Bool := do
+    unless concl.isAppOfArity ``WritesWithin 3 do return false
+    unless (concl.getArg! 2).consumeMData.getAppFn.constName? == m.getAppFn.constName? do
+      return false
+    unless ← isDefEq (concl.getArg! 0) α <&&> isDefEq (concl.getArg! 2) m do return false
+    let sg ← mkFreshExprSyntheticOpaqueMVar (← sub (← instantiateMVars (concl.getArg! 1)))
+    unless ← inclClose sg.mvarId! do return false
+    g.assign (← mkAppM ``WritesWithin.weaken #[sg, e])
+    return true
+  for d in ← getLCtx do
+    if d.isImplementationDetail then continue
+    let saved ← saveState
+    if ← leaf d.toExpr (← instantiateMVars d.type).consumeMData then return true
+    saved.restore
+  let leaves : List Name :=
+    [``WritesWithin.rawStoreU8, ``WritesWithin.rawStoreU16, ``WritesWithin.rawStoreU32,
+     ``WritesWithin.rawStoreU64, ``WritesWithin.storeU8, ``WritesWithin.storeU16,
+     ``WritesWithin.storeU32, ``WritesWithin.storeU64, ``WritesWithin.addU64At,
+     ``WritesWithin.subU64At, ``WritesWithin.pubkeyCopy]
+  for thm in leaves do
+    let saved ← saveState
+    try
+      let c ← mkConstWithFreshMVarLevels thm
+      let (args, bis, concl) ← forallMetaTelescope (← inferType c)
+      if ← leaf (mkAppN c args) concl then
+        for i in [:args.size] do
+          let mv := args[i]!.mvarId!
+          if bis[i]! != .default || (← mv.isAssigned) then continue
+          let m' ← mkFreshExprSyntheticOpaqueMVar (← instantiateMVars (← mv.getType))
+          mv.assign m'
+          unless ← closeSide m'.mvarId! do throwError "side condition"
+        return true
+      saved.restore
+    catch _ => saved.restore
+  let comb (thm : Name) (n : Nat) : TacticM Bool := do
+    let saved ← saveState
+    try
+      let gs ← g.apply (← mkConstWithFreshMVarLevels thm)
+      if gs.length != n then throwError "arity"
+      for g' in gs do
+        let (_, g') ← g'.intros
+        unless ← proveWritesWithin g' do throwError "branch"
+      return true
+    catch _ => saved.restore; return false
+  if m.isAppOfArity ``Bind.bind 6 then return ← comb ``WritesWithin.bind 2
+  if m.isAppOfArity ``ite 5 then return ← comb ``WritesWithin.ite 2
+  if m.isAppOfArity ``dite 5 then return ← comb ``WritesWithin.dite 2
+  if m.isAppOfArity ``Pure.pure 4 then return ← comb ``WritesWithin.pure 0
+  return false
+
 /-- The transfer lemma for a read equality `R s' args = R s args`, if `R` is a known reader. -/
 private def readLemma? (lhs rhs : Expr) : MetaM (Option Name) := do
   let lhs := lhs.consumeMData
@@ -2460,7 +2684,8 @@ private def readLemma? (lhs rhs : Expr) : MetaM (Option Name) := do
   let simple : List (Name × Name) :=
     [(``SvmState.readU8, ``readU8_of_unch), (``SvmState.readU16, ``readU16_of_unch),
      (``SvmState.readU32, ``readU32_of_unch), (``SvmState.readU64, ``readU64_of_unch),
-     (``readPubkey, ``readPubkey_of_unch), (``accKey, ``accKey_of_unch),
+     (``readPubkey, ``readPubkey_of_unch), (``SvmState.readI64, ``readI64_of_unch),
+     (``accKey, ``accKey_of_unch),
      (``accOwner, ``accOwner_of_unch)]
   for (op, thm) in simple do
     if c == op && la.size == 2 then
@@ -2520,8 +2745,15 @@ def frameClose (g : MVarId) (graph : Option (Array Edge) := none) : TacticM Unit
     proveUnch hu.mvarId! graph
     g.assign (← mkAppM ``WireAuto.CpiBufAuto.HdrEq.of_unchanged #[hv, hu])
     return
+  if t.isAppOfArity ``WritesWithin 3 then
+    if ← proveWritesWithin g then return
   if let some (_, lhs, rhs) := t.eq? then
     if lhs == rhs then g.assign (← mkEqRefl lhs); return
+    if let (some (c, l), some (c', r)) := (← fieldProj? lhs, ← fieldProj? rhs) then
+      if c == c' && (← proveField g c r l) then return
+    if let (.app lf x, .app rf y) := (lhs.consumeMData, rhs.consumeMData) then
+      if lf.isAppOfArity ``SvmState.mem 1 && rf.isAppOfArity ``SvmState.mem 1 && (← isDefEq x y) then
+        if ← proveMemPoint g rf.appArg! lf.appArg! x graph then return
     if let some thm ← readLemma? lhs rhs then return ← proveRead g thm graph
     if ← readback g lhs graph then return
     if ← readback g rhs graph (symm := true) then return
@@ -2530,13 +2762,14 @@ where
   /-- `R s' p = v` from a local write `b = a.writeXX p v` and preservation from `b` to `s'`. -/
   readback (g : MVarId) (lhs : Expr) (graph : Option (Array Edge)) (symm := false) : TacticM Bool := g.withContext do
     let lhs := lhs.consumeMData
-    let readers : List (Name × Name × Name) :=
-      [(``SvmState.readU8, ``SvmState.writeU8, ``readU8_of_written),
-       (``SvmState.readU16, ``SvmState.writeU16, ``readU16_of_written),
-       (``SvmState.readU32, ``SvmState.writeU32, ``readU32_of_written),
-       (``SvmState.readU64, ``SvmState.writeU64, ``readU64_of_written),
-       (``readPubkey, ``writePubkey, ``readPubkey_of_written)]
-    for (rd, wr, thm) in readers do
+    let readers : List (Name × Name × List Name) :=
+      [(``SvmState.readU8, ``SvmState.writeU8, [``readU8_of_written]),
+       (``SvmState.readU16, ``SvmState.writeU16, [``readU16_of_written]),
+       (``SvmState.readU32, ``SvmState.writeU32, [``readU32_of_written]),
+       (``SvmState.readU64, ``SvmState.writeU64, [``readU64_of_written]),
+       (``SvmState.readI64, ``SvmState.writeU64, [``readI64_of_written_i64, ``readI64_of_written]),
+       (``readPubkey, ``writePubkey, [``readPubkey_of_written])]
+    for (rd, wr, thms) in readers do
       unless lhs.isAppOfArity rd 2 do continue
       let p := lhs.getArg! 1
       for d in ← getLCtx do
@@ -2545,25 +2778,66 @@ where
         let w := w.consumeMData
         unless w.isAppOfArity wr 3 do continue
         unless ← isDefEq (w.getArg! 1) p do continue
-        let saved ← saveState
-        try
-          let g' ← if symm then g.applySymm else pure g
-          let c ← mkConstWithFreshMVarLevels thm
-          let (args, bis, _) ← forallMetaTelescopeReducing (← inferType c)
-          let e := mkAppN c args
-          let hbIdx := args.size - (if rd == ``SvmState.readU8 then 2 else 3)
-          unless ← isDefEq args[hbIdx]! d.toExpr do throwError "readback mismatch"
-          unless ← isDefEq (← inferType e) (← g'.getType) do throwError "readback mismatch"
-          for i in [:args.size] do
-            let m := args[i]!.mvarId!
-            if bis[i]! != .default || (← m.isAssigned) then continue
-            let ty := (← instantiateMVars (← m.getType)).consumeMData
-            let m' ← mkFreshExprSyntheticOpaqueMVar ty
-            m.assign m'
-            if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId! graph else proveSide m'.mvarId!
-          g'.assign (← instantiateMVars e)
-          return true
-        catch _ => saved.restore
+        for thm in thms do
+          let saved ← saveState
+          try
+            let g' ← if symm then g.applySymm else pure g
+            let c ← mkConstWithFreshMVarLevels thm
+            let (args, bis, _) ← forallMetaTelescopeReducing (← inferType c)
+            let e := mkAppN c args
+            let hbIdx := args.size - (if rd == ``SvmState.readU8 then 2 else 3)
+            unless ← isDefEq args[hbIdx]! d.toExpr do throwError "readback mismatch"
+            unless ← isDefEq (← inferType e) (← g'.getType) do throwError "readback mismatch"
+            for i in [:args.size] do
+              let m := args[i]!.mvarId!
+              if bis[i]! != .default || (← m.isAssigned) then continue
+              let ty := (← instantiateMVars (← m.getType)).consumeMData
+              let m' ← mkFreshExprSyntheticOpaqueMVar ty
+              m.assign m'
+              if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId! graph
+              else proveSide m'.mvarId!
+            g'.assign (← instantiateMVars e)
+            return true
+          catch _ => saved.restore
+    if lhs.isAppOfArity ``readPubkey 2 then
+      return ← readbackCopy g lhs graph symm
+    return false
+  /-- `readPubkey s' dst = readPubkey t src` from a local `pubkeyCopy dst src t = .ok () b` and
+      preservation from `b` to `s'`; a different source state is reached by one more read transfer. -/
+  readbackCopy (g : MVarId) (lhs : Expr) (graph : Option (Array Edge)) (symm : Bool) :
+      TacticM Bool := g.withContext do
+    for d in ← getLCtx do
+      if d.isImplementationDetail then continue
+      let some (_, _, fn, _, ok) := runParts? (← instantiateMVars d.type).consumeMData | continue
+      unless fn.isAppOfArity ``pubkeyCopy 2 && ok.isAppOfArity ``SvmStep.ok 3 do continue
+      unless ← isDefEq (fn.getArg! 0) (lhs.getArg! 1) do continue
+      let saved ← saveState
+      try
+        let g' ← if symm then g.applySymm else pure g
+        let c ← mkConstWithFreshMVarLevels ``readPubkey_of_pubkeyCopy
+        let (args, bis, concl) ← forallMetaTelescopeReducing (← inferType c)
+        let e := mkAppN c args
+        unless ← isDefEq args[args.size - 2]! d.toExpr do throwError "copy mismatch"
+        unless ← isDefEq (concl.getArg! 1) lhs do throwError "copy mismatch"
+        for i in [:args.size] do
+          let m := args[i]!.mvarId!
+          if bis[i]! != .default || (← m.isAssigned) then continue
+          let ty := (← instantiateMVars (← m.getType)).consumeMData
+          let m' ← mkFreshExprSyntheticOpaqueMVar ty
+          m.assign m'
+          if ty.isAppOf ``AccMemUnchanged then proveUnch m'.mvarId! graph
+          else proveSide m'.mvarId!
+        let e ← instantiateMVars e
+        let goal ← instantiateMVars (← g'.getType)
+        let some (_, _, rhs) := goal.eq? | throwError "not an equation"
+        let have_ ← instantiateMVars (concl.getArg! 2)
+        if ← isDefEq have_ rhs then g'.assign e
+        else
+          let tr ← mkFreshExprSyntheticOpaqueMVar (← mkEq have_ rhs)
+          proveRead tr.mvarId! ``readPubkey_of_unch graph
+          g'.assign (← mkEqTrans e tr)
+        return true
+      catch _ => saved.restore
     return false
 
 end FrameClose
@@ -2573,7 +2847,9 @@ end FrameClose
     `memEqOutside` goals. Local `SymFrame`/`MemBelowSpOr`/`MemStackOr`/`memEqOutside` frames and
     exact state equations (`s₁ = s.writeU64 …`) and successful stores and pubkey copies are chained
     by breadth-first search. Footprint disjointness and inclusion use `Avoids`, span geometry, and
-    the stack pointers of intermediate states. -/
+    the stack pointers of intermediate states. It also closes `s'.f = s.f` for every non-memory
+    state field, `s'.mem x = s.mem x` outside every footprint, `readI64`/`readPubkey` readback
+    (including after `pubkeyCopy`) and `WritesWithin P m` for store/bind/`if` actions. -/
 elab (name := svmFrameClose) "svm_frame_close" : tactic => do
   let g ← Lean.Elab.Tactic.getMainGoal
   FrameClose.frameClose g
@@ -3155,6 +3431,89 @@ run_cmd do
      ``cpiWriteback, ``step_sysInvokeSignedC, ``step_sysGetClock,
      ``step_sysLogComputeUnits, ``step_setField, ``step_bind, ``step_terminal, ``step_final]
   pure ()
+
+/-! #### v3: state fields, pointwise memory, raw readback and `WritesWithin` over a 12-store chain -/
+
+/-- Twelve stores and a `pubkeyCopy`, like a PDA-seed writer. -/
+private def storeChain (p src : Ptr) : SolanaM Unit := do
+  storeU64 p 0 1
+  storeU64 p 8 2
+  storeU8 p 16 3
+  storeU16 p 18 4
+  storeU32 p 20 5
+  storeU64 p 24 6
+  pubkeyCopy (p + 32) src
+  storeU64 p 64 7
+  storeU64 p 72 8
+  storeU64 p 80 9
+  storeU64 p 88 10
+  storeU64 p 96 11
+
+/-- 1. Every non-memory field survives the chain (`stackSp` in both directions). -/
+private theorem storeChain_fields (p src : Ptr) (s s' : SvmState)
+    (h : storeChain p src s = .ok () s') :
+    s'.stackSp = s.stackSp ∧ s.stackSp = s'.stackSp ∧ s'.slot = s.slot ∧ s'.logs = s.logs ∧
+      s'.cpiTrace = s.cpiTrace ∧ s'.rent = s.rent ∧ s.callerProgramId = s'.callerProgramId ∧
+      s'.returnData = s.returnData ∧ s'.cpiHandler = s.cpiHandler := by
+  unfold storeChain at h
+  svm_symexec h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> svm_frame_close
+
+/-- 2. Pointwise equality outside every written span, in both directions. -/
+private theorem storeChain_points (p src : Ptr) (s s' : SvmState) (hv : SpanValid p 128)
+    (x : Ptr) (hx : x.toNat < p.toNat ∨ p.toNat + 128 ≤ x.toNat)
+    (hlo : s.stackSp.toNat ≤ x.toNat) (h : storeChain p src s = .ok () s') :
+    s'.mem x = s.mem x ∧ s.mem x = s'.mem x := by
+  unfold storeChain at h
+  svm_symexec h
+  have h128 : (128 : UInt64).toNat = 128 := rfl
+  have : ¬ inSpan p 128 x := by unfold inSpan; omega
+  refine ⟨?_, ?_⟩ <;> svm_frame_close
+
+/-- 3. Raw words and the copied key read back across the later disjoint writes. -/
+private theorem storeChain_readback (p src : Ptr) (s s' : SvmState) (hv : SpanValid p 128)
+    (hsv : SpanValid src 32) (hd : spansDisjoint p 128 src 32) (hr : MathSpecs.StackRoom s 0)
+    (h : storeChain p src s = .ok () s') :
+    s'.readU64 (p + 0) = 1 ∧ s'.readU64 (p + 8) = 2 ∧ s'.readU8 (p + 16) = 3 ∧
+      s'.readU16 (p + 18) = 4 ∧ s'.readU32 (p + 20) = 5 ∧ 6 = s'.readU64 (p + 24) ∧
+      readPubkey s' (p + 32) = readPubkey s src ∧ s'.readU64 (p + 96) = 11 ∧
+      s'.readI64 (p + 64) = (7 : UInt64).toInt64 := by
+  unfold storeChain at h
+  svm_symexec h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> svm_frame_close
+
+/-- 3b. Signed readback and a `writePubkey` key survive disjoint writes, a later overlap is refused. -/
+private theorem signed_readback {s₀ s₁ s₂ s₃ : SvmState} {base : Ptr} {v : Int64} {k : Pubkey}
+    (hv : SpanValid base 128) (h₁ : s₁ = s₀.writeU64 (base + 8) v.toUInt64)
+    (h₂ : s₂ = writePubkey s₁ (base + 32) k) (h₃ : s₃ = s₂.writeU64 (base + 96) 7) :
+    s₃.readI64 (base + 8) = v ∧ readPubkey s₃ (base + 32) = k := by
+  refine ⟨?_, ?_⟩ <;> svm_frame_close
+
+private theorem overlap_refused {s₀ s₁ s₂ : SvmState} {base : Ptr}
+    (h₁ : s₁ = s₀.writeU64 (base + 8) 1) (h₂ : s₂ = s₁.writeU64 (base + 12) 7) :
+    True := by
+  fail_if_success (have : s₂.readU64 (base + 8) = 1 := by svm_frame_close)
+  fail_if_success (have : s₂.mem (base + 8) = s₀.mem (base + 8) := by svm_frame_close)
+  have : s₂.stackSp = s₀.stackSp := by svm_frame_close
+  trivial
+
+/-- 4. `WritesWithin P` for a predicate known only through `hP`, over the whole chain. -/
+private theorem storeChain_writes (p src : Ptr) (P : Ptr → Prop) (hv : SpanValid p 128)
+    (hP : ∀ y, inSpan p 128 y → P y) : WritesWithin P (storeChain p src) := by
+  unfold storeChain
+  svm_frame_close
+
+private theorem branch_writes (p : Ptr) (b : Bool) (P : Ptr → Prop) (hv : SpanValid p 64)
+    (hP : ∀ y, inSpan p 64 y → P y) :
+    WritesWithin P (do (if b then storeU8 p 0 1 else storeU16 p 2 3); storeU64 p 8 4) := by
+  svm_frame_close
+
+/-- 4b. The state-relation form, with a footprint only known through `hP`. -/
+private theorem chain_below {s₀ s₁ s₂ : SvmState} {base : Ptr} (P : Ptr → Prop)
+    (hv : SpanValid base 64) (hr : MathSpecs.StackRoom s₀ 0) (hP : ∀ y, inSpan base 64 y → P y)
+    (h₁ : SymFrame (WSpan (base + 0) 8) s₀ s₁) (h₂ : s₂ = s₁.writeU64 (base + 16) 5) :
+    MemStackOr s₀ s₂ P ∧ MemBelowSpOr s₀ s₂ P := by
+  refine ⟨?_, ?_⟩ <;> svm_frame_close
 
 end SelfTest
 
