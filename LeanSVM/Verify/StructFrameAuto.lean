@@ -1,6 +1,7 @@
 import LeanSVM.Verify.HandlerAuto
 import LeanSVM.Verify.MathAuto
 import LeanSVM.Verify.WireAuto
+import LeanSVM.Verify.StructUpdateAuto
 
 /-! Layout contexts, readback through mixed state transitions, and pure fixed-point arithmetic. -/
 
@@ -420,6 +421,11 @@ private def typedReaders (expr : Expr) : CoreM (Array Ident) := do
   return names.map mkIdent
 
 private def evalFieldEq (typed : Bool) : TacticM Unit := focus do
+  -- whole `svm_struct` records and their fields: one generated lemma per step, no unfolding
+  if typed then
+    if ← StructUpdateAuto.closeStructRead (← getMainGoal) then
+      replaceMainGoal []
+      return
   if typed then withMainContext do
     let readers ← typedReaders (← getMainTarget)
     unless readers.isEmpty do
@@ -620,7 +626,15 @@ private theorem mixed_read_key : readPubkey s₆ (d + Dex.ownerOff) = key := by 
 
 end MixedChain
 
-example {p q : Ptr} {s t : SvmState} (hp : SpanValid p Dex.size) (hq : SpanValid q Mkt.size)
+-- A 35-field record: `svm_field_eq` uses the generated lemmas instead of unfolding every field.
+open StructUpdateAuto.Bench in
+example (p : Ptr) (s₀ s₁ s₂ s₃ : SvmState) (seq fee : UInt64) (admin : Pubkey)
+    (hp : SpanValid p Market.size) (h₁ : Market.set_seq p seq s₀ = .ok () s₁)
+    (h₂ : Market.set_feeBps p fee s₁ = .ok () s₂) (h₃ : Market.set_admin p admin s₂ = .ok () s₃) :
+    Market.read s₃ p = { Market.read s₀ p with seq, feeBps := fee, admin } := by
+  svm_field_eq
+
+example {p q : Ptr} {s t : SvmState} (hp : SpanValid p Dex.size) (_hq : SpanValid q Mkt.size)
     (hd : spansDisjoint p Dex.size q Mkt.size)
     (h : memEqOutside t.mem s.mem (inSpan q Mkt.size)) :
     (Dex.read t p).count = (Dex.read s p).count := by svm_field_eq
@@ -647,7 +661,7 @@ example {p : Ptr} {s t : SvmState} {v : Pubkey} (hp : SpanValid p Dex.size)
     (h : Dex.set_owner p v s = .ok () t) :
     Dex.read t p = { Dex.read s p with owner := v } := by svm_field_eq
 
-private theorem rejects_unsafe_reads (s t : SvmState) (p q : Ptr)
+example (s t : SvmState) (p q : Ptr)
     (_hp : SpanValid p Dex.size) (_hq : SpanValid q Mkt.size)
     (_h : MemStackOr s t (inSpan q Mkt.size)) (_val : UInt32) : True := by
   fail_if_success have : (s.writeU32 (p + 4) _val).readU64 p = s.readU64 p := by svm_field_eq

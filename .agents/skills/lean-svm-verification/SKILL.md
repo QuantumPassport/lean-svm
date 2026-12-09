@@ -294,11 +294,20 @@ See [§28. ConstructiveAuto](references/constructive-auto.md) for checked exampl
 check/fold, stride-mutation and forward-execution principles for `go (i n : UInt64)` loops, with the
 `svm_loop_eqs`, `svm_loop_frame`, `svm_loop_check`, `svm_loop_inv` and `svm_loop_fwd` tactics.
 See [§30. LoopAuto](references/loop-auto.md) for checked examples.
-**C12. Transaction environments and handler wiring.** Bundle exact serialized preconditions
+
+**C13. Transaction environments and handler wiring.** Bundle exact serialized preconditions
 with `TxEnv` and add commit geometry with `AgaveTxEnv`. Use `svm_peel_accounts` for cursor
 and guard facts, `svm_peel_cpi` for decoded calls and writeback frames, and
 `svm_wire_handler` for a successful entrypoint and its Agave commit.
 See [§29. TxEnv and DispatchAuto](references/dispatch-auto.md) for checked examples.
+
+**C14. Whole-struct `svm_struct` lemmas.** Every `svm_struct S` also generates `S.read_congr`,
+`S.read_of_disjoint_write`, `S.set_f_read`, `S.set_f_writesWithin_field`, `S.zero`, and, when
+`S.size % 8 = 0`, `S.zeroWords_read`. `svm_struct_update`, `svm_pres_close`, `svm_field_eq`, and
+`svm_frame_close` chain `S.read_after_set_f`, `S.read_eq_of_mem_agree`, and `S.zeroWords_read` instead
+of unfolding every field of `S.read`, so a 35-field record closes in under 1,500 heartbeats.
+`StructFrameAuto` now imports `StructUpdateAuto`.
+See [§27. StructUpdateAuto](references/struct-update-auto.md) for checked examples.
 
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 

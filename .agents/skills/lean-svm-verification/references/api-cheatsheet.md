@@ -116,6 +116,10 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 | `Name.read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `require_ne_f_ok_iff` | Pure-record refinement. Write lemmas take `hv : SpanValid base Name.size`. |
 | `Name.set_f_memStackOr`, `set_f_memStackOr_struct`, `set_f_stackSp`, `set_f_preserves_meta`, `set_f_succeeds` | Auto-generated per-field (`u8`/`u16`/`u32`/`u64`/`pubkey`) write-frame (`MemStackOr`), `stackSp`/meta preservation, and forward totality + readback (`∃ s', set_f … = .ok () s' ∧ read s' = …`). |
 | `Name.read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx` | Framing across `AccMemUnchanged` / `MemStackOr` / disjoint struct writes and `serializeTx`/`commitTx` byte readback. |
+| `Name.read_congr`, `read_of_{memEqOutside,writesWithin,disjoint_write}` | Frame `Name.read` field-free. |
+| `Name.set_f_read`, `set_f_writesWithin_field` | Record update after `set_f`; field-precise write footprint. |
+| `Name.zero`, `zeroWords_read`, `zeroInit` | All-zero record; readback after `CPI.zeroWords p 0 (size >>> 3)`. |
+| `svm_struct_congr [h₀, …]`, `svm_struct_congr using [h, …]` | Record equations; [§27](struct-update-auto.md). |
 | `loadPubkeyAt`, `storePubkeyAt`, `{storeU8,…,storePubkeyAt}_at_spec`, `*_writesWithin`, `readU*_after_write`, `readU*_eq_of_accUnch`, `SpanValid` | Generic building blocks the macro uses. |
 
 ## 9. `TypedAccounts` — `svm_accounts`, `check*`, `unpack*`

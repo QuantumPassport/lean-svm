@@ -375,16 +375,14 @@ theorem of_pubkeyCopy {dst src : Ptr} (h : pubkeyCopy dst src s = .ok () s') :
     SymFrame (WSpan dst 32) s s' :=
   pubkeyCopy_frame h
 
-/-- `CPI.zeroWords` writes exactly `8 * nWords` bytes at `base + off`, without side conditions. -/
-theorem of_zeroWords {base off nWords : UInt64} (h : CPI.zeroWords base off nWords s = .ok () s') :
-    SymFrame (WSpan (base + off) (nWords.toNat * 8)) s s' := by
+/-- `CPI.zeroWords` changes memory only inside its `8 * nWords` bytes at `base + off`; unlike
+    `of_zeroWords`, the footprint has no stack part. -/
+theorem memEq_of_zeroWords {base off nWords : UInt64} (h : CPI.zeroWords base off nWords s = .ok () s') :
+    memEqOutside s'.mem s.mem (WSpan (base + off) (nWords.toNat * 8)) ∧ s'.slot = s.slot := by
   suffices H : ∀ n : Nat, ∀ (o nw : UInt64) (st st' : SvmState), nw.toNat = n →
       CPI.zeroWords base o nw st = .ok () st' →
       (∀ x, ¬ WSpan (base + o) (nw.toNat * 8) x → st'.mem x = st.mem x) ∧
-        st'.slot = st.slot by
-    obtain ⟨hm, hsl⟩ := H _ off nWords s s' rfl h
-    exact ⟨fun x hx => hm x fun hw => hx (Or.inr hw),
-      Nat.le_of_eq (by rw [PeelFrameAuto.zeroWords_stackSp h]), hsl⟩
+        st'.slot = st.slot from H _ off nWords s s' rfl h
   intro n
   induction n with
   | zero =>
@@ -413,6 +411,13 @@ theorem of_zeroWords {base off nWords : UInt64} (h : CPI.zeroWords base off nWor
       rw [hsub, ← u64_add_assoc]
       exact WSpan.not_of_shift fun hw => hx (hw.mono (by rw [h8, hnw]; omega))
     rw [ihm x hx', hs1, mem_writeU64_of_not_wspan _ _ fun hw => hx (hw.mono (by omega))]
+
+/-- `CPI.zeroWords` writes exactly `8 * nWords` bytes at `base + off`, without side conditions. -/
+theorem of_zeroWords {base off nWords : UInt64} (h : CPI.zeroWords base off nWords s = .ok () s') :
+    SymFrame (WSpan (base + off) (nWords.toNat * 8)) s s' :=
+  have hm := memEq_of_zeroWords h
+  ⟨fun x hx => hm.1 x fun hw => hx (Or.inr hw),
+    Nat.le_of_eq (by rw [PeelFrameAuto.zeroWords_stackSp h]), hm.2⟩
 
 /-- `stackAlloc` only moves the stack pointer; it needs room to avoid wrapping. -/
 theorem of_stackAlloc {size p : UInt64}
@@ -2179,6 +2184,10 @@ def edgeOf? (h t : Expr) : MetaM (Option Edge) := do
     let some a := stateOfMem? (t.getArg! 1) | return none
     return some { src := a, dst := b, region := t.getArg! 2, mem := h }
   if let some (_, _, fn, s, ok) := runParts? t then
+    if fn.isAppOfArity ``CPI.zeroWords 3 && ok.isAppOfArity ``SvmStep.ok 3 then
+      let mem ← mkAppM ``And.left #[← mk ``SymFrame.memEq_of_zeroWords]
+      let some (_, _, region) := (← inferType mem).app3? ``memEqOutside | return none
+      return some { src := s, dst := ok.getArg! 2, region, mem }
     if fn.isAppOfArity ``pubkeyCopy 2 && ok.isAppOfArity ``SvmStep.ok 3 then
       let effects ← mk ``SymFrame.pubkeyCopy_effects
       return some {
@@ -2276,6 +2285,89 @@ private theorem inSpan_of_wspan_valid {p n x : Ptr} (hv : SpanValid p n) (hx : W
     inSpan p n x :=
   (WSpan.iff_inSpan (Nat.le_of_lt hv.2)).mp hx
 
+private theorem wspan_layout_false {b sz o q z x : Ptr} {n : Nat} (hv : SpanValid b sz)
+    (fit : o.toNat + n ≤ sz.toNat) (hd : spansDisjoint b sz q z) (hx : inSpan q z x)
+    (hw : WSpan (b + o) n x) : False := by
+  have hv2 := hv.2
+  have hbo : (b + o).toNat = b.toNat + o.toNat := u64_add_toNat_noWrap (by omega)
+  have hw' := (WSpan.iff_inSpanNat (by omega)).mp hw
+  unfold inSpanNat at hw'
+  unfold inSpan at hx
+  unfold spansDisjoint at hd
+  omega
+
+private theorem wspan_layout_false₀ {b sz q z x : Ptr} {n : Nat} (hv : SpanValid b sz)
+    (fit : n ≤ sz.toNat) (hd : spansDisjoint b sz q z) (hx : inSpan q z x) (hw : WSpan b n x) :
+    False := by
+  have hv2 := hv.2
+  have hw' := (WSpan.iff_inSpanNat (by omega)).mp hw
+  unfold inSpanNat at hw'
+  unfold inSpan at hx
+  unfold spansDisjoint at hd
+  omega
+
+private theorem inSpan_layout_false {b sz o q z x w : Ptr} (hv : SpanValid b sz)
+    (fit : o.toNat + w.toNat ≤ sz.toNat) (hd : spansDisjoint b sz q z) (hx : inSpan q z x)
+    (hw : inSpan (b + o) w x) : False :=
+  not_inSpan_of_spansDisjoint hd hx (hv.inSpan_sub fit hw)
+
+private theorem inSpan_layout_false₀ {b sz q z x w : Ptr} (_hv : SpanValid b sz)
+    (fit : w.toNat ≤ sz.toNat) (hd : spansDisjoint b sz q z) (hx : inSpan q z x)
+    (hw : inSpan b w x) : False :=
+  not_inSpan_of_spansDisjoint hd hx ⟨hw.1, Nat.lt_of_lt_of_le hw.2 (Nat.add_le_add_left fit _)⟩
+
+/-- `False` from `x` in the read span `inside` and in a write `h` that lies inside a `SpanValid`
+    account disjoint from the read span: both spans are layout facts, so no arithmetic search. -/
+private def layoutFalse (g : MVarId) (inside h : FVarId) : TacticM Bool := g.withContext do
+  let ht := (← instantiateMVars (← inside.getType)).consumeMData
+  let t := (← instantiateMVars (← h.getType)).consumeMData
+  unless ht.isAppOfArity ``inSpan 3 do return false
+  let (q, z, x) := (ht.getArg! 0, ht.getArg! 1, ht.getArg! 2)
+  let wspan := t.isAppOfArity ``WSpan 3
+  unless (wspan || t.isAppOfArity ``inSpan 3) && t.getArg! 2 == x do return false
+  let (a, n) := (t.getArg! 0, t.getArg! 1)
+  let same (a b : Expr) : MetaM Bool := withReducible (isDefEq a b)
+  let lctx ← getLCtx
+  -- the read span must be one side of a local `spansDisjoint`; the other side is the account
+  for dd in lctx do
+    let td := (← instantiateMVars dd.type).consumeMData
+    unless td.isAppOfArity ``spansDisjoint 4 do continue
+    let (b, sz, hd) ← if (← same (td.getArg! 2) q) && (← same (td.getArg! 3) z) then
+        pure (td.getArg! 0, td.getArg! 1, dd.toExpr)
+      else if (← same (td.getArg! 0) q) && (← same (td.getArg! 1) z) then
+        pure (td.getArg! 2, td.getArg! 3, ← mkAppM ``spansDisjoint_symm #[dd.toExpr])
+      else continue
+    -- the write is the account itself or `account + offset`
+    let mut off? := none
+    if ← same a b then off? := some none
+    else if a.isAppOfArity ``HAdd.hAdd 6 then
+      if ← same (a.getArg! 4) b then off? := some (some (a.getArg! 5))
+    let some off := off? | continue
+    let some dv ← lctx.findDeclM? fun dv => do
+        let tv := (← instantiateMVars dv.type).consumeMData
+        unless tv.isAppOfArity ``SpanValid 2 do return none
+        unless (← same (tv.getArg! 0) b) && (← same (tv.getArg! 1) sz) do return none
+        return some dv
+      | continue
+    let width := if wspan then n else mkApp (mkConst ``UInt64.toNat) n
+    let szN := mkApp (mkConst ``UInt64.toNat) sz
+    let fitTy ← match off with
+      | some o => mkAppM ``LE.le #[← mkAppM ``HAdd.hAdd #[mkApp (mkConst ``UInt64.toNat) o, width], szN]
+      | none => mkAppM ``LE.le #[width, szN]
+    if fitTy.hasFVar || fitTy.hasMVar then continue
+    let saved ← saveState
+    try
+      unless ← ofExceptKernelException (Kernel.isDefEq (← getEnv) {} (← mkDecide fitTy)
+        (mkConst ``Bool.true)) do continue
+      let lemma := match wspan, off with
+        | true, some _ => ``wspan_layout_false | true, none => ``wspan_layout_false₀
+        | false, some _ => ``inSpan_layout_false | false, none => ``inSpan_layout_false₀
+      let pf ← mkAppM lemma #[dv.toExpr, ← mkDecideProof fitTy, hd, mkFVar inside, mkFVar h]
+      g.assign (← mkFalseElim (← g.getType) pf)
+      return true
+    catch _ => saved.restore
+  return false
+
 /-- Close `False` from the `∨`-tree `h` and membership in the read span. -/
 private def splitOrFalse (inside : FVarId) : Nat → MVarId → FVarId → TacticM Bool
   | 0, _, _ => return false
@@ -2301,6 +2393,7 @@ private def splitOrFalse (inside : FVarId) : Nat → MVarId → FVarId → Tacti
         unless ← withReducible (isDefEq t (mkApp (hAvoid.getArg! 2) x).headBeta) do continue
         g.assign (mkApp3 d.toExpr x (mkFVar inside) (mkFVar h))
         return true
+    if ← layoutFalse g inside h then return true
     if ← arithClose g then return true
     -- dirty-data footprints of canonical slots
     if !(← instantiateMVars (← h.getType)).isAppOf ``TxCommitFrame.dirtyData then return false

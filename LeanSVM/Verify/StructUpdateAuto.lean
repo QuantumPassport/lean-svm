@@ -467,6 +467,8 @@ private structure Context where
   preReads : Array Expr
   bulk : Array Expr
   rewrites : Array Expr := #[]
+  /-- Successful runs `op s = .ok v t` as `(op, s, t, proof)`. -/
+  runs : Array (Expr × Expr × Expr × Expr) := #[]
 
 private def addParts (e : Expr) : Option (Expr × Expr) :=
   if e.isAppOfArity ``HAdd.hAdd 6 then some (e.getArg! 4, e.getArg! 5) else none
@@ -497,8 +499,32 @@ private theorem writesWithin_mem {α : Type} {R : Ptr → Prop} {m : SolanaM α}
     (w : WritesWithin R m) (h : m s = .ok v t) : memEqOutside t.mem s.mem R :=
   w s v t h
 
+private def offsetValue (e : Expr) : MetaM (Option Nat) := do
+  if e.hasFVar then return none
+  let n ← whnfD (toNat e)
+  return n.rawNatLit? <|> n.nat?
+
+/-- `zeroWords b 0 n` over a whole `SpanValid b z` span with `8 * n = z`: a frame on `inSpan b z`. -/
+private def zeroSpanEdge (ctx : Context) (op s t h : Expr) : MetaM (Option FrameClose.Edge) := do
+  unless op.isAppOfArity ``CPI.zeroWords 3 do return none
+  unless (← offsetValue (op.getArg! 1)) == some 0 do return none
+  let some n ← offsetValue (op.getArg! 2) | return none
+  for (b, z, hv) in ctx.valid do
+    unless (← same b (op.getArg! 0)) && (← offsetValue z) == some (8 * n) do continue
+    let c ← mkConstWithFreshMVarLevels ``zeroWords_span
+    let (args, _, _) ← forallMetaTelescope (← inferType c)
+    unless args.size == 7 do return none
+    for (m, v) in args.zip #[b, z, s, t, hv] do m.mvarId!.assign v
+    args[5]!.mvarId!.assign (← mkDecideProof (← instantiateMVars (← inferType args[5]!)))
+    -- the word count equals `z >>> 3` by evaluation; the kernel checks it
+    args[6]!.mvarId!.assign (← mkExpectedTypeHint h (← instantiateMVars (← inferType args[6]!)))
+    let pf ← instantiateMVars (mkAppN c args)
+    let mem ← mkAppM ``And.left #[← mkAppM ``And.right #[pf]]
+    return some { src := s, dst := t, region := mkApp2 (mkConst ``inSpan) b z, mem }
+  return none
+
 private def getContext : MetaM Context := do
-  let mut ctx : Context := ⟨← FrameClose.collectEdges, #[], #[], #[], #[], #[]⟩
+  let mut ctx : Context := ⟨← FrameClose.collectEdges, #[], #[], #[], #[], #[], #[]⟩
   let mut runs := #[]
   let mut footprints := #[]
   for d in ← getLCtx do
@@ -549,7 +575,10 @@ private def getContext : MetaM Context := do
         let e : FrameClose.Edge := {
           src := s, dst := t, region := ty.getArg! 1, mem := ← mkAppM ``writesWithin_mem #[w, h] }
         ctx := { ctx with edges := ctx.edges.push e }
-  return ctx
+  for (op, s, t, h) in runs do
+    if let some e ← zeroSpanEdge ctx op s t h then
+      ctx := { ctx with edges := ctx.edges.push e }
+  return { ctx with runs }
 
 private def layoutSpan (ctx : Context) (p w : Expr) : MetaM (Option LayoutSpan) := do
   for (base, size, valid) in ctx.valid do
@@ -647,6 +676,7 @@ private structure Reader where
   written : Name
   preserved : Name
   window : Name
+  deriving Inhabited
 
 private def readers : Array Reader := #[
   ⟨``SvmState.readU8, 1, ``SvmState.writeU8, ``readU8_of_eq_write, ``readU8_of_unch, ``readU8_of_window⟩,
@@ -682,11 +712,6 @@ private def readback (ctx : Context) (r : Reader) (state address width : Expr)
   else mkAppM r.written #[h]
   if eq.isAppOf ``Eq.refl then return some pf
   return some (← mkEqTrans (← mkCongrArg (call r.name #[state]) eq) pf)
-
-private def offsetValue (e : Expr) : MetaM (Option Nat) := do
-  if e.hasFVar then return none
-  let n ← whnfD (toNat e)
-  return n.rawNatLit? <|> n.nat?
 
 private def addressOffset (p dst : Expr) : MetaM (Option (Nat × Expr)) := do
   if ← same p dst then
@@ -914,6 +939,223 @@ private def closeCodecPreserved (g : MVarId) (ctx : Context) (lhs rhs : Expr) : 
   g.assign (← mkAppM ``codecRead_of_unch #[c, hv, h])
   return true
 
+/-! #### Whole-struct chaining for `svm_struct` reads
+
+`S.read t p` is rewritten backwards with one generated lemma per step. Field writes use
+`S.read_after_set_<f>`, disjoint frames use `S.read_eq_of_mem_agree`, and a whole-span
+`zeroWords` uses `S.zeroWords_read`. The fields of `S.read` are never unfolded. -/
+
+/-- The field table of an `svm_struct`, read from the body of `S.read`. -/
+private structure StructInfo where
+  ns : Name
+  ctor : Expr
+  fields : Array Name
+  readers : Array Reader
+  offsets : Array Expr
+  offsetVals : Array Nat
+  size : Expr
+
+private def structInfo? (rd : Name) : MetaM (Option StructInfo) := do
+  let .str ns "read" := rd | return none
+  let env ← getEnv
+  unless isStructure env ns && env.contains (ns ++ `read_eq_of_mem_agree) do return none
+  let some (.defnInfo d) := env.find? rd | return none
+  let ctor := getStructureCtor env ns
+  unless ctor.numParams == 0 && d.levelParams.isEmpty do return none
+  lambdaTelescope d.value fun xs body => do
+    unless xs.size == 2 && body.isAppOfArity ctor.name ctor.numFields do return none
+    let mut rs := #[]
+    let mut offs := #[]
+    let mut vals := #[]
+    for a in body.getAppArgs do
+      let some r := reader? a | return none
+      unless a.getArg! 0 == xs[0]! do return none
+      let some (b, o) := addParts (a.getArg! 1) | return none
+      unless b == xs[1]! && !o.hasFVar do return none
+      let some n ← offsetValue o | return none
+      rs := rs.push r
+      offs := offs.push o
+      vals := vals.push n
+    return some ⟨ns, mkConst ctor.name, getStructureFields env ns, rs, offs, vals, mkConst (ns ++ `size)⟩
+
+/-- `S.read s p` (or a codec read that unfolds to it) as `(info, state, pointer)`. -/
+private def structRead? (e : Expr) : MetaM (Option (StructInfo × Expr × Expr)) := do
+  let e := e.consumeMData
+  unless e.getAppNumArgs ≥ 2 do return none
+  let args := e.getAppArgs
+  let s := args[args.size - 2]!
+  let p := args[args.size - 1]!
+  let fn ← if e.getAppNumArgs == 2 then pure e.getAppFn
+    else if e.isAppOfArity ``TypedStructCodec.read 4 then
+      -- `svm_codec S` stores `S.read` in its `read` field
+      let some rd ← projectCore? (← whnfD args[1]!) 1 | return none
+      pure rd.eta
+    else return none
+  let some rd := fn.constName? | return none
+  return (← structInfo? rd).map (·, s, p)
+
+private def StructInfo.valid (info : StructInfo) (ctx : Context) (p : Expr) : MetaM (Option Expr) :=
+  ctx.valid.findSomeM? fun (q, z, h) => do
+    return if (← same p q) && (← withDefault (isDefEq z info.size)) then some h else none
+
+/-- `S.read t p = S.mk vals`, from `step : S.read t p = F (S.read s p)` and the chain below `s`. -/
+private def chainUpdate (step ih : Expr) (vals : Array Expr) (info : StructInfo) (t p : Expr) :
+    MetaM Expr := do
+  let some (_, _, r) := (← inferType step).eq? | throwError "svm_struct_update: bad step"
+  -- `{ x with f := v }` binds `x` with `have` unless every field is overwritten
+  let update := match r with
+    | .letE n ty _ body _ => .lam n ty body .default
+    | _ => .lam `x (mkConst info.ns) r .default
+  let pf ← mkEqTrans step (← mkCongrArg update ih)
+  let goal ← mkEq (mkApp2 (mkConst (info.ns ++ `read)) t p) (mkAppN info.ctor vals)
+  mkExpectedTypeHint pf goal
+
+/-- A field write `t = s.writeX a v` that lands exactly on field `i` of the struct at `p`. -/
+private def fieldWrite? (info : StructInfo) (p h : Expr) :
+    MetaM (Option (Nat × Expr × Expr × Expr)) := do
+  let some (_, t, w) := (← inferType h).eq? | return none
+  let w := w.consumeMData
+  unless w.getAppNumArgs == 3 do return none
+  let some op := w.getAppFn.constName? | return none
+  let (s, a, v) := (w.getArg! 0, w.getArg! 1, w.getArg! 2)
+  let off ← if ← same a p then pure (some 0) else do
+    let some (b, o) := addParts a | return none
+    unless ← same b p do return none
+    offsetValue o
+  let some off := off | return none
+  for i in [:info.fields.size] do
+    unless info.offsetVals[i]! == off && info.readers[i]!.write == op do continue
+    let target ← mkAppM ``HAdd.hAdd #[p, info.offsets[i]!]
+    let some eq ← sameAddress a target | return none
+    let h ← if eq.isAppOf ``Eq.refl then pure h else
+      mkEqTrans h (← mkCongrFun (← mkCongrArg (mkApp (mkConst op) s) eq) v)
+    let iff ← if op == ``writePubkey then
+        mkAppM ``storePubkeyAt_ok_iff #[p, info.offsets[i]!, v, s, t]
+      else
+        let store := match info.readers[i]!.width with
+          | 1 => ``storeU8_ok_iff | 2 => ``storeU16_ok_iff | 4 => ``storeU32_ok_iff | _ => ``storeU64_ok_iff
+        pure (mkAppN (mkConst store) #[p, info.offsets[i]!, v, mkConst ``Unit.unit, s, t])
+    return some (i, s, v, ← mkAppM ``Iff.mpr #[iff, h])
+  return none
+
+/-- `S.read t p = S.zero` from a run `zeroWords p 0 n s = .ok () t` with `8 * n = S.size`. -/
+private def zeroBase (ctx : Context) (info : StructInfo) (hv p t : Expr) :
+    MetaM (Option (Array Expr × Expr)) := do
+  let lemma := info.ns ++ `zeroWords_read
+  unless (← getEnv).contains lemma do return none
+  let some size ← offsetValue info.size | return none
+  for (op, s, t', h) in ctx.runs do
+    unless t' == t && op.isAppOfArity ``CPI.zeroWords 3 do continue
+    unless (← same (op.getArg! 0) p) && (← offsetValue (op.getArg! 1)) == some 0 do continue
+    unless (← offsetValue (op.getArg! 2)).map (· * 8) == some size do continue
+    let some z ← unfoldDefinition? (mkConst (info.ns ++ `zero)) | return none
+    let z ← whnfCore z
+    unless z.isAppOf info.ctor.constName! do return none
+    -- the run's word count equals `S.size >>> 3` by evaluation; the kernel checks it
+    let (args, _, _) ← forallMetaTelescope (← inferType (mkConst lemma))
+    unless args.size == 5 do return none
+    for (m, v) in args.zip #[p, s, t, hv] do m.mvarId!.assign v
+    let run ← instantiateMVars (← inferType args[4]!)
+    let pf := mkAppN (mkConst lemma) #[p, s, t, hv, ← mkExpectedTypeHint h run]
+    let vals := z.getAppArgs
+    let read := mkApp2 (mkConst (info.ns ++ `read)) t p
+    return some (vals, ← mkExpectedTypeHint pf (← mkEq read (mkAppN info.ctor vals)))
+  return none
+
+/-- Walk backwards from `t`, returning the field values of `S.read t p` and a proof. -/
+private partial def structChain (ctx : Context) (info : StructInfo) (hv p : Expr)
+    (stops : Array (Expr × Expr)) (t : Expr) (seen : List Expr) :
+    TacticM (Array Expr × Expr) := do
+  let read := mkApp2 (mkConst (info.ns ++ `read)) t p
+  let base (src : Expr) : MetaM (Array Expr × Expr) := do
+    let vals := info.fields.map fun f => mkApp (mkConst (info.ns ++ f)) src
+    return (vals, ← mkExpectedTypeHint (← mkEqRefl read) (← mkEq read (mkAppN info.ctor vals)))
+  if let some (_, src) := stops.find? (·.1 == t) then return ← base src
+  if seen.length ≥ 256 then return ← base read
+  if let some r ← zeroBase ctx info hv p t then return r
+  let edges := (← edgesAt ctx t).filter fun e => e.dst == t && e.src != t && !seen.contains e.src
+  for e in edges do
+    let some h := e.writeEq? | continue
+    let some (i, s, v, run) ← fieldWrite? info p h | continue
+    let lemma := info.ns ++ Name.mkSimple ("read_after_set_" ++ info.fields[i]!.toString)
+    let step ← mkAppM ``And.left #[mkAppN (mkConst lemma) #[p, v, s, t, hv, run]]
+    let (vals, ih) ← structChain ctx info hv p stops s (t :: seen)
+    let vals := vals.set! i v
+    return (vals, ← chainUpdate step ih vals info t p)
+  for e in edges do
+    let some hu ← preserves ctx p info.size e true | continue
+    let step := mkAppN (mkConst (info.ns ++ `read_eq_of_mem_agree)) #[e.src, t, p, hv, hu]
+    let (vals, ih) ← structChain ctx info hv p stops e.src (t :: seen)
+    return (vals, ← mkEqTrans step ih)
+  base read
+
+/-- `x.f` for a structure projection `f` (not a class method), as `(x, field index)`. -/
+private def projection? (e : Expr) : MetaM (Option (Expr × Nat)) := do
+  let e := e.consumeMData
+  if let .proj n i x := e then
+    return if isClass (← getEnv) n then none else some (x, i)
+  let some fn := e.getAppFn.constName? | return none
+  let some info ← getProjectionFnInfo? fn | return none
+  unless !info.fromClass && e.getAppNumArgs == info.numParams + 1 do return none
+  return some (e.appArg!, info.i)
+
+/-- A proof of `lhs = rhs` where `lhs` is `S.read t p` or one of its fields. -/
+private def structEq (ctx : Context) (lhs rhs : Expr) : TacticM (Option Expr) := do
+  let (read, field?) := match ← projection? lhs with
+    | some (x, i) => (x, some i)
+    | none => (lhs, none)
+  let some (info, t, p) ← structRead? read | return none
+  let some hv ← info.valid ctx p | return none
+  if field?.isNone then
+    if let some (info', s, q) ← structRead? rhs then
+      if info'.ns == info.ns && (← same p q) then
+        let u ← mkFreshExprSyntheticOpaqueMVar (call ``AccMemUnchanged #[s, t, p, info.size])
+        if ← closeUnchanged u.mvarId! ctx then
+          let pf := mkAppN (mkConst (info.ns ++ `read_eq_of_mem_agree)) #[s, t, p, hv, u]
+          return some (← mkExpectedTypeHint pf (← mkEq lhs rhs))
+  let occ ← IO.mkRef (#[] : Array (Expr × Expr))
+  forEachExpr rhs fun e => do
+    if let some (info', s, q) ← structRead? e then
+      if info'.ns == info.ns && (← same p q) then occ.modify (·.push (s, e))
+  let (vals, pf) ← structChain ctx info hv p (← occ.get) t []
+  match field? with
+  | none =>
+    let some tail ← valueEq ctx (mkAppN info.ctor vals) rhs | return none
+    return some (← mkExpectedTypeHint (← mkEqTrans pf tail) (← mkEq lhs rhs))
+  | some i =>
+    let some v := vals[i]? | return none
+    let some tail ← valueEq ctx v rhs | return none
+    let proj ← mkCongrArg (mkConst (info.ns ++ info.fields[i]!)) pf
+    let head ← mkExpectedTypeHint proj (← mkEq lhs v)
+    return some (← mkEqTrans head tail)
+
+/-- Close `S.read t p = rhs` (or a field of it) by struct-level chaining, and
+    `S.read t p = S.read s p` by one frame. -/
+private def closeStruct (g : MVarId) (ctx : Context) : TacticM Bool := do
+  let saved ← saveState
+  try
+    let g ← usePreReads g ctx
+    let ok ← g.withContext do
+      let goal ← g.getType
+      let some (_, lhs, rhs) := goal.eq? | return false
+      if let some pf ← structEq ctx lhs rhs then
+        g.assign (← mkExpectedTypeHint pf goal)
+        return true
+      if let some pf ← structEq ctx rhs lhs then
+        g.assign (← mkExpectedTypeHint (← mkEqSymm pf) goal)
+        return true
+      return false
+    if ok then return true
+  catch _ => pure ()
+  saved.restore
+  return false
+
+/-- Close `S.read t p = rhs`, `S.read t p = S.read s p`, or an equation on one field of `S.read t p`
+    for an `svm_struct` `S`, by whole-struct chaining over the local context. Returns `false` and
+    leaves `g` unassigned for any other goal. -/
+def closeStructRead (g : MVarId) : TacticM Bool := g.withContext do
+  closeStruct g (← getContext)
+
 private partial def close (g : MVarId) (ctx : Context) (split : Bool) : TacticM Unit := g.withContext do
   let ty ← instantiateMVars (← g.getType)
   if ty.isAppOfArity ``And 2 && split then
@@ -928,6 +1170,7 @@ private partial def close (g : MVarId) (ctx : Context) (split : Bool) : TacticM 
     if ← closeUnchanged g ctx then return
   if let some (_, lhs, rhs) := ty.eq? then
     if ← closeCodecPreserved g ctx lhs rhs then return
+    if ← closeStruct g ctx then return
     if ← closeEq g ctx then return
   if ty.isAppOfArity ``WritesWithin 3 then
     let (fvs, g) ← g.introN 4
@@ -1018,6 +1261,136 @@ measure_struct_update private theorem handler_closer (p q r u v : Ptr) (a b c d 
     AccMemUnchanged a f r 120 ∧ AccMemUnchanged a f u 120 ∧ AccMemUnchanged a f v 120 ∧
     MemStackOr a f (inSpan p 120) := by
   svm_pres_close
+
+/-- A 35-field, 344-byte market record: twenty `u64`, five keys, four `u32`, two `u16`, four `u8`. -/
+svm_struct Market where
+  seq : u64
+  baseLots : u64
+  quoteLots : u64
+  bidCount : u64
+  askCount : u64
+  feeBps : u64
+  makerFee : u64
+  takerFee : u64
+  openInterest : u64
+  fundingRate : u64
+  lastPrice : u64
+  markPrice : u64
+  indexPrice : u64
+  insurance : u64
+  totalLong : u64
+  totalShort : u64
+  cumFunding : u64
+  lastUpdate : u64
+  minSize : u64
+  tickSize : u64
+  admin : pubkey
+  baseMint : pubkey
+  quoteMint : pubkey
+  oracle : pubkey
+  vault : pubkey
+  bidsHead : u32
+  asksHead : u32
+  eventHead : u32
+  eventTail : u32
+  decimals : u16
+  flags : u16
+  tag : u8
+  status : u8
+  bump : u8
+  version : u8
+
+-- Zero-initialize a market, write fifteen fields, and read back both accounts.
+measure_struct_update private theorem market_init (p q : Ptr)
+    (s₀ s₁ s₂ s₃ s₄ s₅ s₆ s₇ s₈ s₉ : SvmState)
+    (s₁₀ s₁₁ s₁₂ s₁₃ s₁₄ s₁₅ s₁₆ : SvmState)
+    (seq bl ql fee mk tk lp mp ms ts : UInt64) (admin mint : Pubkey) (head : UInt32)
+    (dec : UInt16) (tag : UInt8) (hp : SpanValid p Market.size) (_hq : SpanValid q Market.size)
+    (hd : spansDisjoint p Market.size q Market.size)
+    (h₀ : CPI.zeroWords p 0 (Market.size >>> 3) s₀ = .ok () s₁)
+    (h₁ : Market.set_seq p seq s₁ = .ok () s₂) (h₂ : Market.set_baseLots p bl s₂ = .ok () s₃)
+    (h₃ : Market.set_quoteLots p ql s₃ = .ok () s₄) (h₄ : Market.set_feeBps p fee s₄ = .ok () s₅)
+    (h₅ : Market.set_makerFee p mk s₅ = .ok () s₆) (h₆ : Market.set_takerFee p tk s₆ = .ok () s₇)
+    (h₇ : Market.set_lastPrice p lp s₇ = .ok () s₈) (h₈ : Market.set_markPrice p mp s₈ = .ok () s₉)
+    (h₉ : Market.set_minSize p ms s₉ = .ok () s₁₀) (h₁₀ : Market.set_tickSize p ts s₁₀ = .ok () s₁₁)
+    (h₁₁ : Market.set_admin p admin s₁₁ = .ok () s₁₂)
+    (h₁₂ : Market.set_baseMint p mint s₁₂ = .ok () s₁₃)
+    (h₁₃ : Market.set_bidsHead p head s₁₃ = .ok () s₁₄)
+    (h₁₄ : Market.set_decimals p dec s₁₄ = .ok () s₁₅)
+    (h₁₅ : Market.set_tag p tag s₁₅ = .ok () s₁₆) :
+    Market.read s₁₆ p = { Market.zero with
+      seq, baseLots := bl, quoteLots := ql, feeBps := fee, makerFee := mk, takerFee := tk,
+      lastPrice := lp, markPrice := mp, minSize := ms, tickSize := ts, admin, baseMint := mint,
+      bidsHead := head, decimals := dec, tag } ∧
+    Market.read s₁₆ q = Market.read s₀ q ∧
+    (Market.read s₁₆ p).openInterest = 0 ∧ (Market.read s₁₆ p).oracle = Pubkey.zero ∧
+    (Market.read s₁₆ p).feeBps = fee := by
+  svm_pres_close
+
+private def initMarket (p : Ptr) (seq fee : UInt64) (admin : Pubkey) (tag : UInt8) :
+    SolanaM Unit := do
+  CPI.zeroWords p 0 (Market.size >>> 3)
+  Market.set_seq p seq
+  Market.set_feeBps p fee
+  Market.set_admin p admin
+  Market.set_tag p tag
+
+-- The same readback after symbolic execution of a handler.
+measure_struct_update private theorem market_handler (p q : Ptr) (s t : SvmState)
+    (seq fee : UInt64) (admin : Pubkey) (tag : UInt8)
+    (hp : SpanValid p Market.size) (_hq : SpanValid q Market.size)
+    (hd : spansDisjoint p Market.size q Market.size)
+    (h : initMarket p seq fee admin tag s = .ok () t) :
+    Market.read t p = { Market.zero with seq, feeBps := fee, admin, tag } ∧
+    Market.read t q = Market.read s q := by
+  unfold initMarket at h
+  svm_symexec h
+  svm_pres_close
+
+-- `svm_struct_update` on the record alone, with a literal word count.
+measure_struct_update private theorem market_update (p : Ptr)
+    (s₀ s₁ s₂ s₃ s₄ s₅ s₆ s₇ s₈ s₉ : SvmState)
+    (s₁₀ s₁₁ s₁₂ s₁₃ s₁₄ s₁₅ s₁₆ : SvmState)
+    (seq bl ql fee mk tk lp mp ms ts : UInt64) (admin mint : Pubkey) (head : UInt32)
+    (dec : UInt16) (tag : UInt8) (hp : SpanValid p Market.size)
+    (h₀ : CPI.zeroWords p 0 43 s₀ = .ok () s₁)
+    (h₁ : Market.set_seq p seq s₁ = .ok () s₂) (h₂ : Market.set_baseLots p bl s₂ = .ok () s₃)
+    (h₃ : Market.set_quoteLots p ql s₃ = .ok () s₄) (h₄ : Market.set_feeBps p fee s₄ = .ok () s₅)
+    (h₅ : Market.set_makerFee p mk s₅ = .ok () s₆) (h₆ : Market.set_takerFee p tk s₆ = .ok () s₇)
+    (h₇ : Market.set_lastPrice p lp s₇ = .ok () s₈) (h₈ : Market.set_markPrice p mp s₈ = .ok () s₉)
+    (h₉ : Market.set_minSize p ms s₉ = .ok () s₁₀) (h₁₀ : Market.set_tickSize p ts s₁₀ = .ok () s₁₁)
+    (h₁₁ : Market.set_admin p admin s₁₁ = .ok () s₁₂)
+    (h₁₂ : Market.set_baseMint p mint s₁₂ = .ok () s₁₃)
+    (h₁₃ : Market.set_bidsHead p head s₁₃ = .ok () s₁₄)
+    (h₁₄ : Market.set_decimals p dec s₁₄ = .ok () s₁₅)
+    (h₁₅ : Market.set_tag p tag s₁₅ = .ok () s₁₆) :
+    Market.read s₁₆ p = { Market.zero with
+      seq, baseLots := bl, quoteLots := ql, feeBps := fee, makerFee := mk, takerFee := tk,
+      lastPrice := lp, markPrice := mp, minSize := ms, tickSize := ts, admin, baseMint := mint,
+      bidsHead := head, decimals := dec, tag } := by
+  svm_struct_update
+
+private def marketCodec : TypedStructCodec Market := svm_codec Market
+
+-- A codec read takes the same struct-level path as `Market.read`.
+measure_struct_update private theorem market_codec (p : Ptr) (s₀ s₁ s₂ s₃ : SvmState) (pre : Market)
+    (seq fee : UInt64) (admin : Pubkey) (hp : SpanValid p Market.size)
+    (hpre : marketCodec.read s₀ p = pre)
+    (h₁ : Market.set_seq p seq s₀ = .ok () s₁) (h₂ : Market.set_feeBps p fee s₁ = .ok () s₂)
+    (h₃ : Market.set_admin p admin s₂ = .ok () s₃) :
+    marketCodec.read s₃ p = { pre with seq, feeBps := fee, admin } ∧
+    (marketCodec.read s₃ p).openInterest = pre.openInterest := by
+  svm_pres_close
+
+-- `svm_frame_close` keeps a disjoint record across `zeroWords` and four setters.
+measure_struct_update private theorem market_frame_close (p q : Ptr) (s t : SvmState)
+    (seq fee : UInt64) (admin : Pubkey) (tag : UInt8)
+    (hp : SpanValid p Market.size) (hq : SpanValid q Market.size)
+    (hd : spansDisjoint p Market.size q Market.size)
+    (h : initMarket p seq fee admin tag s = .ok () t) : Market.read t q = Market.read s q := by
+  unfold initMarket at h
+  svm_symexec h
+  svm_frame_close
 
 end LeanSVM.Verify.StructUpdateAuto.Bench
 
