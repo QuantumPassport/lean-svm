@@ -356,19 +356,243 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
 
 /-! ### Formal Verification Theorems (Kernel-Checked, 0 `sorry`) -/
 
-/-- Formal theorem: Debt repayment strictly reduces (or zeroes) debt and never underflows. -/
+/-- Clamping the requested repayment to the current debt gives a non-increasing debt balance. -/
 theorem lending_repay_monotone (curDebt reqAmt : Nat) :
     let payAmt := if reqAmt ≤ curDebt then reqAmt else curDebt
     curDebt - payAmt ≤ curDebt ∧ (reqAmt ≥ curDebt → curDebt - payAmt = 0) := by
   dsimp only
   split <;> omega
 
-/-- Formal theorem: Healthy positions (`isHealthyNat`) are strictly immune to liquidation. -/
+/-- A position satisfying `isHealthyNat` has debt at or below the rounded borrowing limit. -/
 theorem lending_healthy_cannot_be_liquidated (colAmount colPrice maxLtvBps debt : Nat)
     (h : isHealthyNat colAmount colPrice maxLtvBps debt) :
     ¬ (debt > ((colAmount * colPrice) / 1000000 * maxLtvBps) / 10000) := by
   unfold isHealthyNat at h
   omega
+
+section HandlerProofs
+
+open LeanSVM.Verify
+
+private theorem stepSerializedCursor {s t : SvmState} {input ixLen : UInt64} {accounts : List SerializedAccSpec}
+    (valid : ValidSerializedInput s input accounts ixLen) {i : Nat} (hi : i < accounts.length)
+    {next : AccountView → SolanaM Unit}
+    (run : (AccountView.nextCursor (accPtr input accounts i) >>= next) s = .ok () t) :
+    next (accPtr input accounts (i + 1)) s = .ok () t := by
+  obtain ⟨acc, cursor, tail⟩ := SymExec.step_nextCursor run
+  rw [valid.nextCursor_at hi] at cursor
+  cases cursor
+  exact tail
+
+private theorem dataWord (account : AccountView) (offset : UInt64) :
+    account + (ABI.accDataOffset + offset) = AccountView.dataPtr account + offset :=
+  (UInt64.add_assoc ..).symm
+
+private theorem stack_spent {s t : SvmState} {bytes : UInt64} (room : bytes.toNat ≤ s.stackSp.toNat)
+    (step : t.stackSp = s.stackSp ∨ t.stackSp = s.stackSp - bytes) :
+    s.stackSp.toNat ≤ t.stackSp.toNat + bytes.toNat := by
+  rcases step with h | h
+  · rw [h]; omega
+  · rw [h, u64_sub_toNat_noWrap room]; omega
+
+private theorem accrueInterest_stack {market : AccountView} {s t : SvmState} {idx : UInt64}
+    (room : 48 ≤ s.stackSp.toNat) (run : accrueInterest market s = .ok idx t) :
+    s.stackSp.toNat ≤ t.stackSp.toNat + 48 := by
+  unfold accrueInterest at run
+  obtain ⟨slot, clock, tick, run⟩ := (bind_ok_iff ..).mp run
+  have clockRun : getClockSlot s = .ok slot clock := by
+    simpa only [readCurrentSlot, getClockSlot, loadU64, UInt64.add_zero] using tick
+  have sub := u64_sub_toNat_noWrap (a := s.stackSp) (b := 40) (by change 40 ≤ _; omega)
+  have nonzero : s.stackSp - 40 ≠ 0 := by
+    intro eq
+    rw [eq] at sub
+    change 0 = s.stackSp.toNat - 40 at sub
+    omega
+  have clockSp := (getClockSlot_ok_spec slot s clock (by omega) nonzero clockRun).2.1
+  have clockNat : clock.stackSp.toNat = s.stackSp.toNat - 40 := by
+    exact (congrArg UInt64.toNat clockSp).trans sub
+  iterate 2 replace run := PeelFrameAuto.bind_readDataU64_ok run
+  split at run
+  · replace run := PeelFrameAuto.bind_readDataU64_ok run
+    obtain ⟨_, mid, mul, run⟩ := (bind_ok_iff ..).mp run
+    have room8 : (8 : UInt64).toNat ≤ clock.stackSp.toNat := by change 8 ≤ _; omega
+    have spent := stack_spent room8 (mulDiv64_ok_spec _ _ _ _ _ _ room8 mul).2.2.1
+    replace run := (SymExec.step_checkedAdd64 run).2
+    simp only [AccountView.writeDataU64, bind_ok_iff, rawStoreU64_ok_iff, pure_ok_iff] at run
+    obtain ⟨⟨⟩, _, rfl, ⟨⟩, _, rfl, _, rfl⟩ := run
+    change s.stackSp.toNat ≤ mid.stackSp.toNat + 48
+    change clock.stackSp.toNat ≤ mid.stackSp.toNat + 8 at spent
+    omega
+  · obtain ⟨_, rfl⟩ := (pure_ok_iff ..).mp run
+    omega
+
+private theorem refreshDebt_spec {obl : AccountView} {idx debt : UInt64} {s t : SvmState}
+    (run : refreshDebt obl idx s = .ok debt t) :
+    (t.stackSp = s.stackSp ∨ t.stackSp = s.stackSp - 8) ∧
+      ((AccountView.dataPtr obl).toNat + 56 ≤ 2 ^ 64 → t.readU64 (AccountView.dataPtr obl + oDebt) = debt) := by
+  unfold refreshDebt at run
+  iterate 2 replace run := PeelFrameAuto.bind_readDataU64_ok run
+  split at run
+  · simp only [AccountView.writeDataU64, bind_ok_iff, rawStoreU64_ok_iff, pure_ok_iff, dataWord] at run
+    obtain ⟨⟨⟩, _, rfl, rfl, rfl⟩ := run
+    refine ⟨Or.inl rfl, fun fit => ?_⟩
+    rw [readU64_writeU64_field_disj _ _ _ _ _ (by decide) (by change _ + 40 + 8 ≤ _; omega) fit]
+  · obtain ⟨q, mid, div, run⟩ := (bind_ok_iff ..).mp run
+    simp only [AccountView.writeDataU64, bind_ok_iff, rawStoreU64_ok_iff, pure_ok_iff, dataWord] at run
+    obtain ⟨⟨⟩, _, rfl, ⟨⟩, _, rfl, rfl, rfl⟩ := run
+    constructor
+    · rcases MathSpecs.mulDiv64_state_eq _ _ _ _ _ _ div with rfl | rfl
+      · exact Or.inl rfl
+      · exact Or.inr rfl
+    · intro fit
+      rw [readU64_writeU64_field_disj _ _ _ _ _ (by decide) (by change _ + 40 + 8 ≤ _; omega) fit,
+        readU64_writeU64_same']
+
+private theorem serializedDataLen {s : SvmState} {input ixLen : UInt64} {accounts : List SerializedAccSpec}
+    (valid : ValidSerializedInput s input accounts ixLen) {i : Nat} (hi : i < accounts.length)
+    (nonDup : (accounts[i]'hi).isDup = false) :
+    s.readU64 (accPtr input accounts i + ABI.accDataLenOffset) = (accounts[i]'hi).dataLen := by
+  have slot := valid.slotsValid i hi
+  simp only [ValidAccSlot, nonDup, Bool.false_eq_true, ↓reduceIte] at slot
+  exact slot.2.2.2.2.2.2.2.1
+
+/-- Successful repayment strictly reduces the refreshed debt, and clears it for a full repayment. -/
+theorem handleRepay_debt_decreases {s t : SvmState} {input progId ixPtr ixLen : UInt64}
+    {accounts : List SerializedAccSpec} (valid : ValidSerializedInput s input accounts ixLen)
+    (count : 7 ≤ accounts.length)
+    (marketSlot : (accounts[1]'(by omega)).isDup = false) (oblSlot : (accounts[2]'(by omega)).isDup = false)
+    (run : handleRepay (accPtr input accounts 0) progId ixPtr ixLen s = .ok () t) :
+    let market := accPtr input accounts 1
+    let obl := accPtr input accounts 2
+    let debtWord := AccountView.dataPtr obl + oDebt
+    ∃ curIdx accrued curDebt refreshed,
+      accrueInterest market s = .ok curIdx accrued ∧ refreshDebt obl curIdx accrued = .ok curDebt refreshed ∧
+      refreshed.readU64 debtWord = curDebt ∧
+      let reqAmt := s.readU64 (ixPtr + 1)
+      let payAmt := if reqAmt ≤ curDebt then reqAmt else curDebt
+      (t.readU64 debtWord).toNat = curDebt.toNat - payAmt.toNat ∧
+      t.readU64 debtWord < refreshed.readU64 debtWord ∧ (curDebt ≤ reqAmt → t.readU64 debtWord = 0) := by
+  dsimp only
+  unfold handleRepay at run
+  replace run := (SymExec.step_require run).2
+  iterate 6 replace run := stepSerializedCursor valid (by omega) run
+  simp only [checkMarket, checkObligation, bind_assoc] at run
+  svm_symexec run
+  have mLen := (serializedDataLen valid _ marketSlot).symm.trans
+    (show s.readU64 (accPtr input accounts 1 + ABI.accDataLenOffset) = mSize by assumption)
+  have oLen := (serializedDataLen valid _ oblSlot).symm.trans
+    (show s.readU64 (accPtr input accounts 2 + ABI.accDataLenOffset) = oSize by assumption)
+  obtain ⟨layout, mFit, oFit⟩ := valid.data_disjoint _ _ (by decide) marketSlot oblSlot
+  rw [mLen, oLen] at layout
+  rw [mLen] at mFit
+  rw [oLen] at oFit
+  let market := AccountView.dataPtr (accPtr input accounts 1)
+  let obl := AccountView.dataPtr (accPtr input accounts 2)
+  change market.toNat + (128 + 10240) < 2 ^ 64 at mFit
+  change obl.toNat + (64 + 10240) < 2 ^ 64 at oFit
+  have totalAddr : (market + mTotBor).toNat = market.toNat + 40 :=
+    u64_add_toNat_noWrap (by change market.toNat + 40 < _; omega)
+  have debtAddr : (obl + oDebt).toNat = obl.toNat + 40 :=
+    u64_add_toNat_noWrap (by change obl.toNat + 40 < _; omega)
+  have totalFit : (market + mTotBor).toNat + 8 ≤ 2 ^ 64 := by omega
+  have debtFit : (obl + oDebt).toNat + 8 ≤ 2 ^ 64 := by omega
+  change market.toNat + (128 + 10240) ≤ obl.toNat ∨ obl.toNat + (64 + 10240) ≤ market.toNat at layout
+  have disjoint : spansDisjoint (market + mTotBor) 8 (obl + oDebt) 8 := by
+    change (market + mTotBor).toNat + 8 ≤ (obl + oDebt).toNat ∨
+      (obl + oDebt).toNat + 8 ≤ (market + mTotBor).toNat
+    omega
+  obtain ⟨curIdx, accrued, accrual, run⟩ := (bind_ok_iff ..).mp run
+  obtain ⟨curDebt, refreshed, refresh, run⟩ := (bind_ok_iff ..).mp run
+  obtain ⟨positive, run⟩ := SymExec.step_require run
+  replace run := PeelFrameAuto.bind_readDataU8_ok run
+  obtain ⟨⟨⟩, transferred, _, run⟩ := (bind_ok_iff ..).mp run
+  simp only [AccountView.writeDataU64, AccountView.readDataU64] at run
+  obtain ⟨written, word, _, _, run⟩ := SymExec.step_storeU64 run
+  replace run := SymExec.step_loadU64 run
+  have final := (rawStoreU64_ok_iff ..).mp run
+  simp only [dataWord] at word final
+  let reqAmt := s.readU64 (ixPtr + 1)
+  let payAmt := if reqAmt ≤ curDebt then reqAmt else curDebt
+  have post : t.readU64 (AccountView.dataPtr (accPtr input accounts 2) + oDebt) = curDebt - payAmt := by
+    rw [final, readU64_writeU64_disjoint_span _ _ _ _ totalFit debtFit disjoint, word, readU64_writeU64_same']
+  have payLe : payAmt ≤ curDebt := by
+    dsimp only [payAmt]
+    split <;> rename_i h
+    · exact h
+    · exact UInt64.le_refl _
+  have payPos : 0 < payAmt.toNat := by
+    exact UInt64.lt_iff_toNat_lt.mp (of_decide_eq_true positive)
+  have subNat := UInt64.toNat_sub_of_le _ _ payLe
+  have refreshedDebt := (refreshDebt_spec refresh).2 (by change obl.toNat + 56 ≤ _; omega)
+  refine ⟨curIdx, accrued, curDebt, refreshed, accrual, refresh, refreshedDebt, ?_, ?_, ?_⟩
+  · rw [post, subNat]
+  · rw [post, refreshedDebt, UInt64.lt_iff_toNat_lt, subNat]
+    have := UInt64.le_iff_toNat_le.mp payLe
+    omega
+  · intro covers
+    rw [post]
+    apply UInt64.toNat_inj.mp
+    rw [subNat]
+    have hCovers := UInt64.le_iff_toNat_le.mp covers
+    by_cases h : reqAmt ≤ curDebt
+    · rw [show payAmt = reqAmt from ite_eq_left h]
+      exact Nat.sub_eq_zero_of_le hCovers
+    · rw [show payAmt = curDebt from ite_eq_right h, Nat.sub_self]
+      rfl
+
+/-- Successful liquidation requires debt above the computed LTV limit. With room for the clock and
+four arithmetic scratch slots, the limit is exactly the floor used by `isHealthyNat`. -/
+theorem handleLiquidate_requires_unhealthy {s t : SvmState} {input progId ixPtr ixLen : UInt64}
+    {accounts : List SerializedAccSpec} (valid : ValidSerializedInput s input accounts ixLen)
+    (count : 12 ≤ accounts.length)
+    (run : handleLiquidate (accPtr input accounts 0) progId ixPtr ixLen s = .ok () t) :
+    let market := accPtr input accounts 1
+    let obl := accPtr input accounts 3
+    ∃ curIdx accrued curDebt refreshed colVal valued maxBor checked,
+      accrueInterest market s = .ok curIdx accrued ∧ refreshDebt obl curIdx accrued = .ok curDebt refreshed ∧
+      let col := refreshed.readU64 (AccountView.dataPtr obl + oCol)
+      let price := refreshed.readU64 (AccountView.dataPtr market + mPrice)
+      let ltv := refreshed.readU16 (AccountView.dataPtr market + mLtvBps)
+      mulDiv64 col price priceBase refreshed = .ok colVal valued ∧
+      mulDiv64 colVal ltv.toUInt64 10000 valued = .ok maxBor checked ∧ curDebt > maxBor ∧
+      (72 ≤ s.stackSp.toNat →
+        maxBor.toNat = ((col.toNat * price.toNat) / 1000000 * ltv.toNat) / 10000 ∧
+        ¬ isHealthyNat col.toNat price.toNat ltv.toNat curDebt.toNat) := by
+  dsimp only
+  unfold handleLiquidate at run
+  replace run := (SymExec.step_require run).2
+  iterate 11 replace run := stepSerializedCursor valid (by omega) run
+  simp only [checkMarket, checkObligation, bind_assoc] at run
+  svm_symexec run
+  obtain ⟨curIdx, accrued, accrual, run⟩ := (bind_ok_iff ..).mp run
+  obtain ⟨curDebt, refreshed, refresh, run⟩ := (bind_ok_iff ..).mp run
+  iterate 2 replace run := PeelFrameAuto.bind_readDataU64_ok run
+  iterate 2 replace run := SymExec.step_loadU16 run
+  obtain ⟨colVal, valued, computeValue, run⟩ := (bind_ok_iff ..).mp run
+  obtain ⟨maxBor, checked, computeMax, run⟩ := (bind_ok_iff ..).mp run
+  simp only [dataWord] at computeValue
+  have unhealthy := of_decide_eq_true (SymExec.step_require run).1
+  refine ⟨curIdx, accrued, curDebt, refreshed, colVal, valued, maxBor, checked, accrual, refresh,
+    computeValue, computeMax, unhealthy, ?_⟩
+  intro room
+  have accruedRoom := accrueInterest_stack (by omega) accrual
+  have refreshedRoom : 16 ≤ refreshed.stackSp.toNat := by
+    have spent := stack_spent (by change 8 ≤ _; omega) (refreshDebt_spec refresh).1
+    change accrued.stackSp.toNat ≤ refreshed.stackSp.toNat + 8 at spent
+    omega
+  have valueSpec := mulDiv64_ok_spec _ _ _ _ _ _ (by omega) computeValue
+  have valuedRoom : 8 ≤ valued.stackSp.toNat := by
+    have spent := stack_spent (by change 8 ≤ _; omega) valueSpec.2.2.1
+    change refreshed.stackSp.toNat ≤ valued.stackSp.toNat + 8 at spent
+    omega
+  have maxSpec := (mulDiv64_ok_spec _ _ _ _ _ _ valuedRoom computeMax).2.1
+  rw [valueSpec.2.1] at maxSpec
+  refine ⟨by simpa [priceBase] using maxSpec, fun healthy => ?_⟩
+  have debtAbove := UInt64.lt_iff_toNat_lt.mp unhealthy
+  rw [maxSpec] at debtAbove
+  exact lending_healthy_cannot_be_liquidated _ _ _ _ healthy (by simpa [priceBase] using debtAbove)
+
+end HandlerProofs
 
 open LeanSVM.Verify LoopAuto in
 private theorem zeroObligation_lt (p : Ptr) : ∀ (i : UInt64) (_ : Unit), i < 8 →

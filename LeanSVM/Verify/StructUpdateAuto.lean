@@ -1082,7 +1082,7 @@ private theorem reversed_writes (p : Ptr) (s t u : SvmState) (v : UInt8) (w : UI
     (h₂ : t.writeU64 (p + 8) w = u) : u.readU8 p = v ∧ u.readU64 (p + 8) = w := by
   svm_pres_close
 
-private theorem partial_overlap (p : Ptr) (s t : SvmState) (x : UInt8)
+example (p : Ptr) (s t : SvmState) (x : UInt8)
     (_hp : SpanValid p 120) (_h : storeU8 p 9 x s = .ok () t) :
     True := by
   fail_if_success

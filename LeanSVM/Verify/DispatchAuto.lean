@@ -350,14 +350,123 @@ def metas (call : CpiCallArgs) (s : SvmState) : List CpiAccount :=
 def infos (call : CpiCallArgs) (s : SvmState) : List CpiAccount :=
   (call.inv s).infos.map fun i => ⟨readPubkey s i.keyPtr, i.isWritable, i.isSigner⟩
 
-/-- Raw seed bytes in group and slice order. Use `privileges` for the runtime's checked authorization. -/
+private def seedSlices (s : SvmState) (base : Ptr) (count : Nat) : List (List UInt8) :=
+  List.ofFn fun i : Fin count =>
+    let slice := base + UInt64.ofNat (16 * i.val)
+    memReadBytes s.mem (s.readU64 slice) (s.readU64 (slice + 8)).toNat
+
+/-- Raw ABI seed slices in group and slice order, before the runtime's pointer and length checks. -/
 def signerSeeds (call : CpiCallArgs) (s : SvmState) : List (List (List UInt8)) :=
   List.ofFn fun group : Fin call.seedsLen.toNat =>
     let entry := call.seedsPtr + UInt64.ofNat (16 * group.val)
-    let base := s.readU64 entry
-    List.ofFn fun i : Fin (s.readU64 (entry + 8)).toNat =>
-      let slice := base + UInt64.ofNat (16 * i.val)
-      memReadBytes s.mem (s.readU64 slice) (s.readU64 (slice + 8)).toNat
+    seedSlices s (s.readU64 entry) (s.readU64 (entry + 8)).toNat
+
+private def decodeSeedGroup (s : SvmState) (entry : Ptr) : Option (List UInt8) :=
+  let base := memReadU64 s.mem entry
+  let count := memReadU64 s.mem (entry + 8)
+  if count > MAX_PDA_SEEDS || (count != 0 && base == 0) || s.callerProgramId.length != 32 then none
+  else decodeSignerSeedGroup s.mem base count.toNat
+
+/-- The flattened byte strings considered by the PDA signer check. Rejected groups are skipped. -/
+def decodedSignerSeeds (call : CpiCallArgs) (s : SvmState) : List (List UInt8) :=
+  if call.seedsLen == 0 || call.seedsLen > MAX_CPI_SIGNERS || call.seedsPtr == 0 then []
+  else (List.ofFn fun group : Fin call.seedsLen.toNat =>
+    decodeSeedGroup s (call.seedsPtr + UInt64.ofNat (16 * group.val))).filterMap id
+
+private theorem seedEntry_succ (base : Ptr) (i : Nat) :
+    base + UInt64.ofNat (16 * (i + 1)) = (base + 16) + UInt64.ofNat (16 * i) := by
+  rw [Nat.mul_succ, UInt64.ofNat_add, UInt64.add_comm (UInt64.ofNat (16 * i)), ← UInt64.add_assoc]
+  rfl
+
+private theorem ofNat_zero : UInt64.ofNat 0 = 0 := rfl
+
+private theorem decodeSignerSeedGroup_eq_flatten (s : SvmState) (base : Ptr) (count : Nat)
+    (valid : ∀ i : Nat, i < count →
+      let slice := base + UInt64.ofNat (16 * i)
+      s.readU64 (slice + 8) ≤ MAX_PDA_SEED_LEN ∧ (s.readU64 (slice + 8) ≠ 0 → s.readU64 slice ≠ 0)) :
+    decodeSignerSeedGroup s.mem base count = some (seedSlices s base count).flatten := by
+  induction count generalizing base with
+  | zero => rfl
+  | succ count ih =>
+    have first := valid 0 (Nat.zero_lt_succ _)
+    simp only [Nat.mul_zero, ofNat_zero, UInt64.add_zero] at first
+    have checked :
+        (s.readU64 (base + 8) > MAX_PDA_SEED_LEN ||
+          (s.readU64 (base + 8) != 0 && s.readU64 base == 0)) = false := by
+      by_cases h : s.readU64 (base + 8) = 0
+      · simp [h]
+      · simp [UInt64.not_lt.mpr first.1, bne_iff_ne.mpr h, beq_false_of_ne (first.2 h)]
+    have rest := ih (base + 16) fun i hi => by
+      simpa only [seedEntry_succ] using valid (i + 1) (Nat.succ_lt_succ hi)
+    simp only [seedSlices, List.ofFn_succ, Fin.val_zero, Nat.mul_zero, ofNat_zero,
+      UInt64.add_zero, Fin.val_succ, seedEntry_succ, List.flatten_cons]
+    rw [decodeSignerSeedGroup, memReadU64_eq_readU64, memReadU64_eq_readU64, checked]
+    simp only [Bool.false_eq_true, ↓reduceIte, rest]
+    rfl
+
+/-- With valid ABI pointers and bounds, each decoded group is exactly the concatenation of its raw slices.
+Null pointers for empty seed arrays or empty slices follow the runtime's zero-length convention. -/
+theorem cpi_decoded_seeds_eq_of_valid
+    (groups : call.seedsLen ≤ MAX_CPI_SIGNERS) (ptr : call.seedsPtr ≠ 0)
+    (caller : s.callerProgramId.length = 32)
+    (valid : ∀ group : Fin call.seedsLen.toNat,
+      let entry := call.seedsPtr + UInt64.ofNat (16 * group.val)
+      let base := s.readU64 entry
+      let count := s.readU64 (entry + 8)
+      count ≤ MAX_PDA_SEEDS ∧ (count ≠ 0 → base ≠ 0) ∧
+        ∀ i : Nat, i < count.toNat →
+          let slice := base + UInt64.ofNat (16 * i)
+          s.readU64 (slice + 8) ≤ MAX_PDA_SEED_LEN ∧ (s.readU64 (slice + 8) ≠ 0 → s.readU64 slice ≠ 0)) :
+    decodedSignerSeeds call s = (signerSeeds call s).map List.flatten := by
+  by_cases empty : call.seedsLen = 0
+  · simp [decodedSignerSeeds, signerSeeds, empty]
+  simp only [decodedSignerSeeds, beq_false_of_ne empty, UInt64.not_lt.mpr groups, decide_false,
+    beq_false_of_ne ptr, Bool.or_self, Bool.false_eq_true, ↓reduceIte, signerSeeds]
+  let raw (group : Fin call.seedsLen.toNat) :=
+    let entry := call.seedsPtr + UInt64.ofNat (16 * group.val)
+    (seedSlices s (s.readU64 entry) (s.readU64 (entry + 8)).toNat).flatten
+  have each (group : Fin call.seedsLen.toNat) :
+      decodeSeedGroup s (call.seedsPtr + UInt64.ofNat (16 * group.val)) = some (raw group) := by
+    have bounds := valid group
+    simp only [decodeSeedGroup, memReadU64_eq_readU64, caller, bne_self_eq_false, Bool.or_false]
+    split
+    · rename_i rejected
+      simp only [Bool.or_eq_true, Bool.and_eq_true, bne_iff_ne, beq_iff_eq] at rejected
+      exact (rejected.elim (fun h => UInt64.not_lt.mpr bounds.1 (of_decide_eq_true h))
+        (fun h => bounds.2.1 h.1 h.2)).elim
+    · exact decodeSignerSeedGroup_eq_flatten s _ _ bounds.2.2
+  simp only [each, List.map_ofFn]
+  change (List.ofFn (some ∘ raw)).filterMap id = List.ofFn raw
+  rw [← List.map_ofFn, List.filterMap_map]
+  simp [Function.comp_def]
+
+private theorem signedBySeedsLoop_eq_any (s : SvmState) (key base : Ptr) (count : Nat) :
+    cpiSignedBySeedsLoop s.mem s.callerProgramId key base count =
+      ((List.ofFn fun i : Fin count => decodeSeedGroup s (base + UInt64.ofNat (16 * i.val))).filterMap
+        id).any (fun bytes =>
+          let digest := LeanSVM.Sha256.hash (bytes ++ s.callerProgramId ++ pdaMarkerBytes)
+          digest == memReadBytes s.mem key 32 && LeanSVM.Ed25519.isOffCurveBytes digest) := by
+  induction count generalizing base with
+  | zero => rfl
+  | succ count ih =>
+    rw [List.ofFn_succ, cpiSignedBySeedsLoop, ih]
+    simp only [Fin.val_zero, Nat.mul_zero, ofNat_zero, UInt64.add_zero, Fin.val_succ,
+      seedEntry_succ, List.filterMap_cons, decodeSeedGroup]
+    split
+    · rfl
+    · cases decodeSignerSeedGroup s.mem (memReadU64 s.mem base) (memReadU64 s.mem (base + 8)).toNat <;> rfl
+
+/-- The syscall's PDA authorization checks these decoded bytes against the key and the off-curve test. -/
+theorem signedBySeeds_eq_any_decoded (call : CpiCallArgs) (s : SvmState) (key : Ptr) :
+    cpiSignedBySeeds s.mem (call.inv s).callerProgramId key (call.inv s).seedsPtr (call.inv s).seedsLen =
+      (decodedSignerSeeds call s).any (fun bytes =>
+        let digest := LeanSVM.Sha256.hash (bytes ++ s.callerProgramId ++ pdaMarkerBytes)
+        digest == memReadBytes s.mem key 32 && LeanSVM.Ed25519.isOffCurveBytes digest) := by
+  change cpiSignedBySeeds s.mem s.callerProgramId key call.seedsPtr call.seedsLen = _
+  unfold cpiSignedBySeeds decodedSignerSeeds
+  split
+  · rfl
+  · exact signedBySeedsLoop_eq_any s key call.seedsPtr call.seedsLen.toNat
 
 theorem programKey_of_header {pk mp nm dp dl : Ptr}
     (header : CpiInstructionHeader s call.ixPtr pk mp nm dp dl) :
@@ -429,7 +538,7 @@ private partial def peelCpi (run : Ident) (rules : Array Term) (required : Bool 
       for (id, defn) in [
         (`cpi_program, ``CpiCallSpec.programKey), (`cpi_data, ``CpiCallSpec.instructionData),
         (`cpi_metas, ``CpiCallSpec.metas), (`cpi_infos, ``CpiCallSpec.infos),
-        (`cpi_seeds, ``CpiCallSpec.signerSeeds)] do
+        (`cpi_seeds, ``CpiCallSpec.signerSeeds), (`cpi_decoded_seeds, ``CpiCallSpec.decodedSignerSeeds)] do
         let name := mkIdent (← withMainContext do pure ((← getLCtx).getUnusedName id))
         evalTactic (← `(tactic| let $name:ident := $(mkIdent defn):ident $callName $stateName))
     return
@@ -443,6 +552,8 @@ private partial def peelCpi (run : Ident) (rules : Array Term) (required : Bool 
 private def cpiRules (rules : Array Term) : Array Term :=
   rules ++ defaultCpiUnfolds.map (fun n => ⟨mkIdent n⟩)
 
+/-- Expose the syscall arguments, pre-state, and transition. `cpi_seeds` preserves the raw ABI
+slices, and `cpi_decoded_seeds` contains the checked, concatenated groups used for PDA authorization. -/
 syntax "svm_peel_cpi " ident (" using " "[" term,* "]")? : tactic
 
 elab_rules : tactic

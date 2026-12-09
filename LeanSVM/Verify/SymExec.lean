@@ -3049,7 +3049,7 @@ private def branchy (p : Ptr) : SolanaM Unit := do
   if t == 1 then storeU8 p 1 7
   storeU8 p 2 9
 
-private theorem branch_stops (p : Ptr) (s s' : SvmState) (h : branchy p s = .ok () s') :
+example (p : Ptr) (s s' : SvmState) (h : branchy p s = .ok () s') :
     branchy p s = .ok () s' := by
   have h' := h
   unfold branchy at h'
@@ -3221,9 +3221,10 @@ private theorem bind_rule_runs (p : Ptr) (s s' : SvmState) (hv : SpanValid p 64)
 
 /-- A rule without a continuation stops the run instead of looping. -/
 private theorem twice_no_cont {β : Type} {p : Ptr} {f : Unit → SolanaM β} {r : β}
-    {s s' : SvmState} (_h : (twice p >>= f) s = .ok r s') : True := trivial
+    {s s' : SvmState} (_h : (twice p >>= f) s = .ok r s') : s.stackSp.toNat < UInt64.size :=
+  s.stackSp.toBitVec.isLt
 
-private theorem stop_without_continuation (p : Ptr) (s s' : SvmState)
+example (p : Ptr) (s s' : SvmState)
     (h : useTwice p s = .ok () s') : useTwice p s = .ok () s' := by
   have h' := h
   unfold useTwice at h'
@@ -3491,11 +3492,10 @@ private theorem signed_readback {s₀ s₁ s₂ s₃ : SvmState} {base : Ptr} {v
 
 private theorem overlap_refused {s₀ s₁ s₂ : SvmState} {base : Ptr}
     (h₁ : s₁ = s₀.writeU64 (base + 8) 1) (h₂ : s₂ = s₁.writeU64 (base + 12) 7) :
-    True := by
+    s₂.stackSp = s₀.stackSp := by
   fail_if_success (have : s₂.readU64 (base + 8) = 1 := by svm_frame_close)
   fail_if_success (have : s₂.mem (base + 8) = s₀.mem (base + 8) := by svm_frame_close)
-  have : s₂.stackSp = s₀.stackSp := by svm_frame_close
-  trivial
+  svm_frame_close
 
 /-- 4. `WritesWithin P` for a predicate known only through `hP`, over the whole chain. -/
 private theorem storeChain_writes (p src : Ptr) (P : Ptr → Prop) (hv : SpanValid p 128)
