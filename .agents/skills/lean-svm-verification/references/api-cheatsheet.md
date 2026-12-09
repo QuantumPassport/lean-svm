@@ -101,7 +101,7 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 
 ---
 
-> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, and §18 `ExecAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
+> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, and §19 `PeelFrameAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
 
 ## 8. `TypedStruct` — `svm_struct`
 
@@ -258,3 +258,16 @@ Standalone import (forward dual of `SvmPeel`); namespace `LeanSVM.Verify.ExecAut
 | `exec_checked{Add,Sub,Mul}64`, `exec_{add,sub}U64At`, `exec_mulDiv64`, `exec_mulDiv64Ceil` | Exact arithmetic forward execution (`toNat`, floor/ceil sandwich, `StackRoom` budget). |
 | `exec_forRange`, `exec_forU64`, `exec_forRange_budgeted`, `exec_forU64_budgeted`, `exec_readStruct`, `exec_writeField` | Bounded forward loop induction and typed struct forward read/write. |
 | `svm_step`, `svm_exec` | Tactics advancing an `ExecOk` (or equivalent `∃ r s', … = .ok r s' ∧ …`) goal by one or all straight-line monadic steps. |
+
+## 19. `PeelFrameAuto` (`import LeanSVM.Verify.PeelFrameAuto`)
+
+Standalone import (imports `FrameAuto`, `SvmPeel`, `Hygiene`); namespace `LeanSVM.Verify.PeelFrameAuto`.
+
+| Symbol | Purpose |
+|---|---|
+| `SvmPeel.PureOp` instances (`instParse0..9`, `instParseIxOnly`, `instParseStrict1..8`, `instUnpack1..8`, `instCheck*`, `instPubkeyIsZero`, `instRequireKeyEq/Ne`, `instReadIx*`) | Automatic `svm_peel` / `svm_peel_all` peeling across all input parsers, account checks, and pubkey/ix helpers. |
+| `svm_peel_step_ext`, `svm_peel_ext_all`, `bind_{pubkeyIsZero,requireKeyEq,check*,readIx*}_ok` | O(1) head-dispatched extended peel tactics and single-step bind peel lemmas. |
+| `StructFrame2`/`3`/`4`, `StructFrame*.of_bundle`, `unionSpan2`/`3`/`4` | Disjoint multi-struct memory frames (`SpanValid` + pairwise `spansDisjoint`), directly constructible from `TxSlotBundle`. |
+| `FrameCtx2`/`3`/`4` (`.refl`, `.trans`, `.stackOnly`, `.stackOnly_mem`, `.upd1..4`, `.upd*_field`, `.preserves_outside`, `.preserves_other_struct`) | Stateful multi-struct readback + `MemStackOr` threading across updates and stack-only steps. |
+| `StackRoom`, `StackStep` (`.refl`, `.trans`, `.mono`, `.of_sp_eq`, `.room_after`, `.of_pureM`) | Composable stack-budget accounting (also exported under `LeanSVM.Verify.MathSpecs`). |
+| `pubkeyCopy_{memStackOr,stackSp,stackStep,preserves_outside}`, `zeroWords_{memStackOr,memStackOr_span,stackSp,stackStep,preserves_outside}` | Reusable framing lemmas for `CPI.pubkeyCopy` and `CPI.zeroWords`. |
