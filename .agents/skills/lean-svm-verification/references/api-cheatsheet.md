@@ -286,7 +286,7 @@ Standalone import (imports `ExecAuto`, `FrameAuto`, `Hygiene`); namespace `LeanS
 
 ## 21. `WireAuto` (`import LeanSVM.Verify.WireAuto`)
 
-Standalone import (imports `FrameAuto`, `TypedCpi`, `SplTokenSpecs`, `Hygiene`); namespace `LeanSVM.Verify.WireAuto`.
+Standalone import (imports `FrameAuto`, `TypedCpi`, `SplTokenSpecs`, `Hygiene`); namespace `LeanSVM.Verify.WireAuto` (CPI-buffer framing lemmas under `WireAuto.CpiBufAuto`).
 
 | Symbol | Purpose |
 |---|---|
