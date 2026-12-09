@@ -42,3 +42,4 @@ import LeanSVM.Verify.TypedCpiExt
 import LeanSVM.Verify.TypedIx
 import LeanSVM.Verify.TypedMath
 import LeanSVM.Verify.Harness
+import LeanSVM.Verify.SvmPeel
