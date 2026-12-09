@@ -49,3 +49,4 @@ import LeanSVM.Verify.AgaveAuto
 import LeanSVM.Verify.StructUpdateAuto
 import LeanSVM.Verify.ConstructiveAuto
 import LeanSVM.Verify.ScopedPda
+import LeanSVM.Verify.LoopAuto

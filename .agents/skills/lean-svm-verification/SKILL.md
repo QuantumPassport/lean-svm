@@ -291,6 +291,11 @@ Register program-specific success theorems with `@[svm_fwd_rule]`. The classic S
 `TransferChecked` rules supply exact balances and an account-memory frame for either signer mode.
 See [§28. ConstructiveAuto](references/constructive-auto.md) for checked examples.
 
+**C12. Bounded `UInt64` loops.** `LeanSVM.Verify.LoopAuto` gives downward-measure induction, frame, read-only
+check/fold, stride-mutation and forward-execution principles for `go (i n : UInt64)` loops, with the
+`svm_loop_eqs`, `svm_loop_frame`, `svm_loop_check`, `svm_loop_inv` and `svm_loop_fwd` tactics.
+See [§30. LoopAuto](references/loop-auto.md) for checked examples.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
