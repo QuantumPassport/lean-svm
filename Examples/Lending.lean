@@ -32,6 +32,7 @@
     [48..56]  debtIndex   : u64
 -/
 import LeanSVM
+import LeanSVM.Verify
 
 open LeanSVM
 open LeanSVM.Math
@@ -384,50 +385,25 @@ theorem lending_initObligation_zero_inits_dirty_mem
         let newCol ← checkedAdd64 oldCol amount
         storeU64 oData oCol newCol) s = .ok () s') :
     s'.readU64 (oData + oCol) = amount ∧ s'.readU64 (oData + oDebt) = 0 := by
-  obtain ⟨_, s0, hz, h⟩ := bind_ok_elim h
+  svm_symexec h
   have hn8 : (oSize >>> 3).toNat = 8 := by decide
-  have ⟨_, hzero0, _⟩ := zeroWords_exact oData 0 (oSize >>> 3) s s0
-    (by have h0 : (0 : UInt64).toNat = 0 := rfl; omega) hz
-  obtain ⟨_, s1, hs1, h⟩ := bind_ok_elim h
-  obtain ⟨_, s2, hp1, h⟩ := bind_ok_elim h
-  obtain ⟨_, s3, hs3, h⟩ := bind_ok_elim h
-  obtain ⟨oldCol, s4, hl, h⟩ := bind_ok_elim h
-  obtain ⟨newCol, s5, ha, h⟩ := bind_ok_elim h
-  dsimp only [storeU8, storeU64, loadU64, rawStoreU8, rawStoreU64, rawLoadU64] at hs1 hs3 hl h
-  have heq1 : s1 = s0.writeU8 (oData + oMagic) MAGIC_OBL := by cases hs1; rfl
-  have heq3 : s3 = s2.writeU64 (oData + oIdx) curIdx     := by cases hs3; rfl
-  have heq4 : oldCol = s3.readU64 (oData + oCol) ∧ s4 = s3 := by cases hl; exact ⟨rfl, rfl⟩
-  have hO0  : (oData + oOwner).toNat = oData.toNat      := by have : oOwner.toNat = 0 := rfl; rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]; omega
-  have hO32 : (oData + oCol).toNat   = oData.toNat + 32 := by have : oCol.toNat = 32 := rfl; rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
-  have hO40 : (oData + oDebt).toNat  = oData.toNat + 40 := by have : oDebt.toNat = 40 := rfl; rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
-  have hO48 : (oData + oIdx).toNat   = oData.toNat + 48 := by have : oIdx.toNat = 48 := rfl; rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
-  have hO56 : (oData + oMagic).toNat = oData.toNat + 56 := by have : oMagic.toNat = 56 := rfl; rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
-  have ⟨_, hpc1⟩ := pubkeyCopy_preserves_outside (oData + oOwner) userKey s1 s2 (by omega) hp1
-  have hMidZero : ∀ x : UInt64, oData.toNat + 32 ≤ x.toNat → x.toNat < oData.toNat + 48 → s3.mem x = 0 := by
-    intro x hx1 hx2
-    have h32 : s3.mem x = s2.mem x := by rw [heq3]; exact mem_writeU64_outside_nat s2 (oData + oIdx) x curIdx (by omega) (Or.inl (by omega))
-    have h21 : s2.mem x = s1.mem x := hpc1 x (Or.inr (by omega))
-    have h10 : s1.mem x = s0.mem x := by
-      rw [heq1]; unfold SvmState.writeU8
-      have hne : x ≠ oData + oMagic := fun he => by rw [he] at hx2; omega
-      simp only [beq_eq_false_iff_ne.mpr hne, Bool.false_eq_true, ↓reduceIte]
-    rw [h32, h21, h10]
-    exact hzero0 x (by have h0 : (0 : UInt64).toNat = 0 := rfl; omega)
-      (by have h0 : (0 : UInt64).toNat = 0 := rfl; omega)
-  have hCol0 : s3.readU64 (oData + oCol) = 0 :=
-    readU64_of_mem_zero s3 (oData + oCol) (by omega) (fun x h1 h2 => hMidZero x (by omega) (by omega))
-  have hold0 : oldCol = 0 := heq4.1.trans hCol0
-  rw [hold0, heq4.2] at ha
-  have h0a : (0 : UInt64) + amount = amount := by
-    apply UInt64.toBitVec_inj.mp; exact BitVec.zero_add amount.toBitVec
-  have hge0 : ((0 : UInt64) + amount ≥ 0) := UInt64.le_iff_toNat_le.mpr (Nat.zero_le _)
-  unfold checkedAdd64 SolanaM.require SolanaM.fail at ha
-  simp only [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure, hge0, decide_true, ↓reduceIte] at ha
-  cases ha; cases h
-  refine ⟨by rw [SvmState.readU64_writeU64_same, h0a], ?_⟩
-  apply readU64_of_mem_zero _ (oData + oDebt) (by omega)
-  intro x h1 h2
-  rw [mem_writeU64_outside_nat s3 (oData + oCol) x (0 + amount) (by omega) (Or.inr (by omega))]
-  exact hMidZero x (by omega) (by omega)
+  have h0 : (0 : UInt64).toNat = 0 := rfl
+  have ⟨_, hz0, _⟩ := zeroWords_exact oData 0 (oSize >>> 3) s s₁ (by omega) hzero
+  have hO32 : (oData + oCol).toNat = oData.toNat + 32 := by
+    have : oCol.toNat = 32 := rfl
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
+  have hO40 : (oData + oDebt).toNat = oData.toNat + 40 := by
+    have : oDebt.toNat = 40 := rfl
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
+  have hCol1 : s₁.readU64 (oData + oCol) = 0 :=
+    readU64_of_mem_zero s₁ (oData + oCol) (by omega) (fun x h1 h2 => hz0 x (by omega) (by omega))
+  have hDebt1 : s₁.readU64 (oData + oDebt) = 0 :=
+    readU64_of_mem_zero s₁ (oData + oDebt) (by omega) (fun x h1 h2 => hz0 x (by omega) (by omega))
+  have hCol4 : s₄.readU64 (oData + oCol) = s₁.readU64 (oData + oCol) := by svm_frame_close
+  have hDebt' : s'.readU64 (oData + oDebt) = s₁.readU64 (oData + oDebt) := by svm_frame_close
+  exact ⟨by rw [hs₅, SvmState.readU64_writeU64_same, hCol4, hCol1, UInt64.zero_add], by rw [hDebt', hDebt1]⟩
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.Lending.")
 
 end Examples.Lending

@@ -12,6 +12,7 @@
     8 bytes little-endian `UInt64` transfer amount in lamports.
 -/
 import LeanSVM
+import LeanSVM.Verify
 
 open LeanSVM
 
@@ -104,5 +105,25 @@ theorem vault_rejects_insufficient_funds
   have hnotge : ¬ (s.readU64 (fromAcc + ABI.accLamportsOffset) ≥ amount) := fun hge =>
     Nat.not_lt_of_ge (UInt64.le_iff_toNat_le.mp hge) (UInt64.lt_iff_toNat_lt.mp hlt)
   simp only [Bind.bind, SolanaM.bind, hnotge, decide_false, Bool.false_eq_true, ↓reduceIte]
+
+open LeanSVM.Verify LeanSVM.Verify.ConstructiveAuto in
+/-- **Constructive liveness**: with sufficient funds, no overflow, and disjoint lamport words,
+    `transferLamports` is *constructed* (`svm_fwd_run`) to succeed with exact balance readbacks. -/
+theorem vault_transfer_live
+    (fromAcc toAcc amount : UInt64) (s : SvmState)
+    (hdisj : spansDisjoint (fromAcc + ABI.accLamportsOffset) 8 (toAcc + ABI.accLamportsOffset) 8)
+    (hFrom : (fromAcc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64)
+    (hTo : (toAcc + ABI.accLamportsOffset).toNat + 8 ≤ 2 ^ 64)
+    (hsuff : amount.toNat ≤ (s.readU64 (fromAcc + ABI.accLamportsOffset)).toNat)
+    (hfit : (s.readU64 (toAcc + ABI.accLamportsOffset)).toNat + amount.toNat < 2 ^ 64) :
+    ∃ t, transferLamports fromAcc toAcc amount s = .ok () t ∧
+      t.readU64 (fromAcc + ABI.accLamportsOffset) = s.readU64 (fromAcc + ABI.accLamportsOffset) - amount ∧
+      t.readU64 (toAcc + ABI.accLamportsOffset) = s.readU64 (toAcc + ABI.accLamportsOffset) + amount := by
+  unfold transferLamports
+  svm_fwd_run
+  svm_pres_close
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.Vault.")
 
 end Examples.Vault

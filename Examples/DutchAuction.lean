@@ -24,6 +24,7 @@
     [136..144] settledPrice : u64
 -/
 import LeanSVM
+import LeanSVM.Verify.Hygiene
 
 open LeanSVM
 open LeanSVM.Math
@@ -241,5 +242,8 @@ theorem dutchPrice_monotone (startP reserveP startS endS s1 s2 : Nat)
                       ((startP - reserveP) * (s2 - startS)) / (endS - startS) :=
             Nat.div_le_div_right hmul
           exact Nat.sub_le_sub_left hdiv startP
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.DutchAuction.")
 
 end Examples.DutchAuction

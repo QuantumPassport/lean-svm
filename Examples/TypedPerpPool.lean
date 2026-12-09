@@ -447,4 +447,42 @@ theorem entrypoint_sumCheck_chain_sound
       congrArg slotLockedNat (hPreSlots j.val j.isLt : poolLayout.readSlotBytes u.poolAcct.data j.val = poolLayout.readSlot u.tx.sPre u.poolData (UInt64.ofNat j.val))
   rw [hHdrEq, hSum, hListEq]
 
+/-! ### Constructive Liveness (`ConstructiveAuto` + `StructUpdateAuto`) -/
+
+open ConstructiveAuto in
+/-- **Constructive liveness + solvency safety for `OpenSlot`**: on a valid pool whose slot `idx` is inactive
+    and whose margin fits and is covered by the deposits, `processOpenSlot` is *constructed* (`svm_fwd_run`)
+    to succeed; the slot reads back exactly as opened, `totalLocked` grows by `margin`, `totalDeposits` is
+    untouched, and the pool stays solvent (`totalLocked ≤ totalDeposits`). -/
+theorem processOpenSlot_live {pp idx : Ptr} {s : SvmState} (side : UInt8) (qty margin price : UInt64)
+    (hv : SpanValid pp PoolHdr.size) (hSlot : SpanValid (pp + PoolHdr.size + idx * PositionSlot.size) PositionSlot.size)
+    (hd : spansDisjoint pp PoolHdr.size (pp + PoolHdr.size + idx * PositionSlot.size) PositionSlot.size)
+    (hAct : (s.readU8 (pp + PoolHdr.size + idx * PositionSlot.size + PositionSlot.activeOff) == 0) = true)
+    (hFits : (PoolHdr.read s pp).totalLocked.toNat + margin.toNat < 2 ^ 64)
+    (hSolv : (PoolHdr.read s pp).totalLocked + margin ≤ (PoolHdr.read s pp).totalDeposits) :
+    ∃ t, processOpenSlot pp idx side qty margin price s = .ok () t ∧
+      PositionSlot.read t (pp + PoolHdr.size + idx * PositionSlot.size) = ⟨1, side, qty, margin, price⟩ ∧
+      (PoolHdr.read t pp).totalLocked = (PoolHdr.read s pp).totalLocked + margin ∧
+      (PoolHdr.read t pp).totalDeposits = (PoolHdr.read s pp).totalDeposits ∧
+      (PoolHdr.read t pp).totalLocked ≤ (PoolHdr.read t pp).totalDeposits := by
+  have f1 := (hv.field_noWrap (off := PoolHdr.totalLockedOff) (w := 8) (by decide)).2.1
+  have f2 := (hv.field_noWrap (off := PoolHdr.totalDepositsOff) (w := 8) (by decide)).2.1
+  have g1 := (hSlot.field_noWrap (off := PositionSlot.activeOff) (w := 1) (by decide)).2.1
+  have g2 := (hSlot.field_noWrap (off := PositionSlot.sideOff) (w := 1) (by decide)).2.1
+  have g3 := (hSlot.field_noWrap (off := PositionSlot.qtyOff) (w := 8) (by decide)).2.1
+  have g4 := (hSlot.field_noWrap (off := PositionSlot.lockedMarginOff) (w := 8) (by decide)).2.1
+  have g5 := (hSlot.field_noWrap (off := PositionSlot.entryPriceOff) (w := 8) (by decide)).2.1
+  have core : ∃ t, processOpenSlot pp idx side qty margin price s = .ok () t ∧
+      PositionSlot.read t (pp + PoolHdr.size + idx * PositionSlot.size) = ⟨1, side, qty, margin, price⟩ ∧
+      (PoolHdr.read t pp).totalLocked = (PoolHdr.read s pp).totalLocked + margin ∧
+      (PoolHdr.read t pp).totalDeposits = (PoolHdr.read s pp).totalDeposits := by
+    unfold processOpenSlot
+    svm_fwd_run
+    svm_pres_close
+  obtain ⟨t, hrun, hslot, hl, hdep⟩ := core
+  exact ⟨t, hrun, hslot, hl, hdep, by rw [hl, hdep]; exact hSolv⟩
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedPerpPool.")
+
 end Examples.TypedPerpPool

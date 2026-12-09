@@ -29,6 +29,7 @@
       Accounts (11): [user(S), pool(W), pdaAuth, mintA, mintB, vaultA(W), vaultB(W), userA(W), userB(W), tokProgA, tokProgB]
 -/
 import LeanSVM
+import LeanSVM.Verify.Hygiene
 
 open LeanSVM
 open LeanSVM.Math
@@ -314,5 +315,8 @@ theorem amm_swap_never_drains_reserve (x y dx feeBps : Nat) (hx : x > 0) (hy : y
     have : 0 < x * y := Nat.mul_pos hx hy
     omega
   simpa [Nat.mul_comm] using this
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.Amm.")
 
 end Examples.Amm

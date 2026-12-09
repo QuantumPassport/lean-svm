@@ -23,6 +23,7 @@
     [88..96] accruedFees : u64
 -/
 import LeanSVM
+import LeanSVM.Verify.Hygiene
 
 open LeanSVM
 open LeanSVM.Math
@@ -245,5 +246,8 @@ theorem curve_sell_bounded_by_reserve (vSol vTok tokensIn feeBps : Nat)
       omega
     simpa [Nat.mul_comm] using this
   omega
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.BondingCurve.")
 
 end Examples.BondingCurve

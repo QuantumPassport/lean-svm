@@ -12,6 +12,7 @@
     `3`            : Reset (requires signer; set count = 0)
 -/
 import LeanSVM
+import LeanSVM.Verify
 
 open LeanSVM
 
@@ -112,5 +113,44 @@ theorem counter_rejects_wrong_owner
   unfold AccountView.isWritable AccountView.ownerPtr pubkeyEq rawLoadU8 rawLoadU64
   simp only [Bind.bind, Pure.pure, SolanaM.bind, SolanaM.pure, SolanaM.require, SolanaM.fail,
     hw, hne, bne_iff_ne, ne_eq, not_false_eq_true, Bool.false_eq_true, ↓reduceIte]
+
+open LeanSVM.Verify LeanSVM.Verify.ConstructiveAuto in
+/-- **Constructive liveness**: a valid owned writable 8-byte counter increments (`op = 1`) without
+    overflow; `svm_fwd_run` constructs the run and the stored count reads back `cur + 1`. -/
+theorem counter_increment_live
+    (acc progId ixPtr ixLen : UInt64) (s : SvmState)
+    (hw : s.readU8 (acc + ABI.accIsWritableOffset) ≠ 0)
+    (howner : readPubkey s (AccountView.ownerPtr acc) = readPubkey s progId)
+    (hd : s.readU64 (acc + ABI.accDataLenOffset) = 8)
+    (hi : ixLen ≥ 1)
+    (hop : s.readU8 (ixPtr + 0) = 1)
+    (hfit : (s.readU64 (acc + (ABI.accDataOffset + 0))).toNat + 1 < 2 ^ 64)
+    (hspan : (acc + (ABI.accDataOffset + 0)).toNat + 8 ≤ 2 ^ 64) :
+    ∃ t, processCounter acc progId ixPtr ixLen s = .ok () t ∧
+      t.readU64 (acc + (ABI.accDataOffset + 0)) = s.readU64 (acc + (ABI.accDataOffset + 0)) + 1 := by
+  unfold processCounter
+  svm_fwd_run
+
+
+open LeanSVM.Verify LeanSVM.Verify.ConstructiveAuto in
+/-- **Constructive liveness**: `op = 2` adds the instruction `delta` exactly when `cur + delta` does not overflow. -/
+theorem counter_add_live
+    (acc progId ixPtr ixLen : UInt64) (s : SvmState)
+    (hw : s.readU8 (acc + ABI.accIsWritableOffset) ≠ 0)
+    (howner : readPubkey s (AccountView.ownerPtr acc) = readPubkey s progId)
+    (hd : s.readU64 (acc + ABI.accDataLenOffset) = 8)
+    (hi : ixLen ≥ 9)
+    (hop : s.readU8 (ixPtr + 0) = 2)
+    (hfit : (s.readU64 (acc + (ABI.accDataOffset + 0))).toNat + (s.readU64 (ixPtr + 1)).toNat < 2 ^ 64)
+    (hspan : (acc + (ABI.accDataOffset + 0)).toNat + 8 ≤ 2 ^ 64) :
+    ∃ t, processCounter acc progId ixPtr ixLen s = .ok () t ∧
+      t.readU64 (acc + (ABI.accDataOffset + 0)) =
+        s.readU64 (acc + (ABI.accDataOffset + 0)) + s.readU64 (ixPtr + 1) := by
+  have hi1 : ixLen ≥ 1 := UInt64.le_trans (by decide : (1 : UInt64) ≤ 9) hi
+  unfold processCounter
+  svm_fwd_run
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.Counter.")
 
 end Examples.Counter

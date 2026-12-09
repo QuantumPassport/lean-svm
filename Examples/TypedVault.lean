@@ -278,3 +278,97 @@ private example (p : Ptr) (limit : UInt64) (s s' : SvmState) (next : Pubkey → 
   simp_all only [UserReceipt.get_owner_ok_iff, and_true]
 
 end GetterPeelTests
+
+/-! ### Constructive Liveness (`ConstructiveAuto` + `TxForward` + `AgaveAuto`) -/
+
+namespace Live
+
+open ConstructiveAuto TxForward TxCommitFrame TxBuilderAuto FrameAuto WireAuto
+
+private def userKey : Pubkey := ⟨1, 0, 0, 0⟩
+private def vaultKey : Pubkey := ⟨2, 0, 0, 0⟩
+private def receiptKey : Pubkey := ⟨3, 0, 0, 0⟩
+private def progKey : Pubkey := ⟨4, 0, 0, 0⟩
+private def metas := mkMetas [(userKey, false), (vaultKey, true), (receiptKey, true)]
+private def signers := [userKey]
+private def userSlot : Fin metas.length := ⟨0, by decide⟩
+private def vaultSlot : Fin metas.length := ⟨1, by decide⟩
+private def receiptSlot : Fin metas.length := ⟨2, by decide⟩
+
+/-- Fresh initialized accounts (`total = receipt = 0`, receipt owned by `userKey`) or funded ones (`total = 5`). -/
+private def vaultBytes (total : UInt8) : ByteArray :=
+  ⟨#[0x4C, 0x55, 0x41, 0x56, total] ++ Array.replicate 39 0⟩
+private def receiptBytes (balance : UInt8) : ByteArray :=
+  ⟨#[0x54, 0x50, 0x43, 0x52, 0, 0, 0, 0, balance] ++ Array.replicate 7 0 ++ #[1] ++ Array.replicate 31 0⟩
+
+private def genesis (total : UInt8) : Chain :=
+  putChainAcct (putChainAcct (putChainAcct { accts := fun _ => none }
+    (mkChainAcct userKey Pubkey.zero 1 ByteArray.empty))
+    (mkChainAcct vaultKey progKey 1 (vaultBytes total)))
+    (mkChainAcct receiptKey progKey 1 (receiptBytes total))
+
+private abbrev Step :=
+  ProgramAgaveStep progKey entrypoint (fun _ => False) (fun _ => False) (· = userKey)
+    (fun _ => False) (fun _ => True)
+
+private theorem metaKeys : (metas.map TxAccMeta.key).Nodup := by
+  apply mkMetas_nodup
+  simp only [List.map_cons, List.map_nil, List.nodup_cons, List.mem_singleton, List.nodup_nil, and_true]
+  decide
+
+private theorem present (total : UInt8) : ∀ m ∈ metas, (genesis total).accts m.key ≠ none := by
+  intro m hm
+  change m ∈ [⟨userKey, false⟩, ⟨vaultKey, true⟩, ⟨receiptKey, true⟩] at hm
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl | rfl <;>
+    simp [genesis, putChainAcct, mkChainAcct, userKey, vaultKey, receiptKey]
+
+private theorem sizes (total : UInt8) (m : TxAccMeta) (hm : m ∈ metas) :
+    ((genesis total).acctOrEmpty m.key).data.size ≤ MAX_PERMITTED_DATA_LENGTH := by
+  change m ∈ [⟨userKey, false⟩, ⟨vaultKey, true⟩, ⟨receiptKey, true⟩] at hm
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl | rfl <;>
+    simp [genesis, Chain.acctOrEmpty, putChainAcct, mkChainAcct, userKey, vaultKey, receiptKey,
+      vaultBytes, receiptBytes, MAX_PERMITTED_DATA_LENGTH, ByteArray.size, Array.size_append]
+
+private def bundle (total op : UInt8) :
+    TxSlotBundle (genesis total) metas signers (mkIxU8U64 op 3) progKey metas.length :=
+  mkBundle metaKeys (by decide) (by simp [PACKET_DATA_SIZE]) (sizes total)
+
+/-- **Constructive liveness + safety (deposit)**: a signed `Deposit 3` against freshly initialized accounts is
+    *constructed* (`svm_tx_step` runs the real `entrypoint` through `VaultAccs.unpack`, `checkMagic`, `add_*`, and
+    the Agave commit) as a `ProgramAgaveStep`; the committed vault and receipt both read `3`, and the
+    signer's account is untouched. -/
+theorem deposit_live :
+    ∃ c', Step (genesis 0) c' signers ∧
+      (VaultState.readBytes (c'.acctOrEmpty vaultKey).data).totalDeposits = 3 ∧
+      (UserReceipt.readBytes (c'.acctOrEmpty receiptKey).data).balance = 3 ∧
+      c'.accts userKey = (genesis 0).accts userKey := by
+  let b := bundle 0 1
+  have hCover : CommitCoverage b [vaultSlot, receiptSlot] := commitCoverage_of_present (present 0)
+  have hSign : ∀ k ∈ signers, k = userKey ∧ ¬ False := by simp [signers]
+  have hClean : userKey ∉ dirtyKeys b [vaultSlot, receiptSlot] := by
+    change userKey ∉ [vaultKey, receiptKey]
+    decide
+  svm_tx_step b dirty [vaultSlot, receiptSlot]
+
+/-- **Constructive liveness + safety (withdraw)**: the receipt owner withdrawing `3` of `5` leaves both
+    ledgers at `2`. -/
+theorem withdraw_live :
+    ∃ c', Step (genesis 5) c' signers ∧
+      (VaultState.readBytes (c'.acctOrEmpty vaultKey).data).totalDeposits = 2 ∧
+      (UserReceipt.readBytes (c'.acctOrEmpty receiptKey).data).balance = 2 ∧
+      c'.accts userKey = (genesis 5).accts userKey := by
+  let b := bundle 5 2
+  have hCover : CommitCoverage b [vaultSlot, receiptSlot] := commitCoverage_of_present (present 5)
+  have hSign : ∀ k ∈ signers, k = userKey ∧ ¬ False := by simp [signers]
+  have hClean : userKey ∉ dirtyKeys b [vaultSlot, receiptSlot] := by
+    change userKey ∉ [vaultKey, receiptKey]
+    decide
+  svm_tx_step b dirty [vaultSlot, receiptSlot]
+end Live
+
+open Lean Elab Command in
+#eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedVault.")
+
+end Examples.TypedVault
