@@ -355,6 +355,31 @@ Standalone import (not in `import LeanSVM.Verify`); imports `TxBuilderAuto`, `Wi
 | `svm_tx_step b [dirty […]] [using […]]` | End-to-end `ProgramAgaveStep` compiler via `ProgramAgaveStep.targetTx` (`AgaveTxBounds` + `CommitCoverage` + `MultiSlotPost`). |
 | `fwd_to_agaveStep`, `fwd_to_agaveTrace_{snoc,cons}`, `commitSlot_read{U8,U16,U32,U64,Pubkey,Struct,StructAt}`, `commitSlot_{dataSize,meta}` | Direct trace composition and committed-slot ByteArray readbacks (no manual `sliceBytes` unfolding). |
 
+### Framed transaction sequences
+
+- `FramedAgaveTrace pid prog isOffCurve isProgPda allowedSigners allowedInboundPdas guard keep c₀ c₁`
+  bundles a `ProgramAgaveTrace` and exact database lookup equality at each key satisfying `keep`.
+- `FramedAgaveTrace.refl` starts a sequence. Use `.trans` to join two sequences with the same
+  protected-key predicate, and `.commit` to append a step from a matching `MultiSlotPost`.
+- `fwd_to_framedAgaveTrace D prev hSign hExec clean` appends a successful `ExecFramed` handler.
+  The bundle supplies `AgaveTxBounds`. Use `D : DirtySlotSet b` to supply writable slots and
+  coverage together. The result carries the new trace, handler postcondition, and slot readbacks.
+- `commitSlot_preserved slots clean observe` transports an account observation through one
+  commit. Use `trace.lookup key hk` for a database lookup or `trace.read hk observe` for an
+  observation through the whole sequence.
+
+For each handler, prove a helper that takes a framed prefix and the handler's current preconditions.
+Use `svm_fwd` for the execution fact, then append the transaction and extract the next preconditions
+from the returned `MultiSlotPost`. A sequence can then reuse those helpers directly.
+
+```lean
+obtain ⟨_, tr₁, oracle⟩ := updateOracle (.refl genesis) hGenesis
+obtain ⟨_, tr₂, refreshed⟩ := refreshLeg tr₁ oracle
+obtain ⟨_, tr₃, traded⟩ := trade tr₂ refreshed
+obtain ⟨c', tr₄, received⟩ := withdraw tr₃ traded
+exact ⟨c', tr₄.trace, received, tr₄.read hProtected ChainAcct.lamports⟩
+```
+
 ## 25. `SymExec` (`import LeanSVM.Verify.SymExec`)
 
 Standalone import (not in `import LeanSVM.Verify`); imports `PeelFrameAuto`, `WireAuto`, `MathAuto`, `TypedStruct`, `Hygiene`. Namespace `LeanSVM.Verify.SymExec`.
@@ -363,6 +388,37 @@ Standalone import (not in `import LeanSVM.Verify`); imports `PeelFrameAuto`, `Wi
 |---|---|
 | `WSpan a n x`, `WSpan.iff_inSpan` | Exact mod-`2^64` write footprint (stores need no no-wrap premise; `svm_frame_close` converts to `inSpan`). |
 | `MemBelowBoundOr`, `MemBelowSpOr`, `SymFrame W s s'`, `withStackSp`, `SymFrame.{refl,trans,weaken,to_memStackOr,of_*,*_preserved}` | Composable relational frame (`mem`, `spLe`, `slotEq`) & read-preservation algebra. |
-| `step_*` (90 guard-preserving bind eliminators) | Exact single-step eliminators across `require`, `load/store*`, `check*`, `parse*`, `unpack*`, `pubkey*`, `checked*64`, `mulDiv64`, `pubkeyCopy`, `zeroWords`, `stackAlloc`, `log64`, `svm_struct` setters. |
+| `step_*` | Guard-preserving bind eliminators for loads, stores, checks, arithmetic, syscalls, and DSL setters. |
 | `svm_symexec h [n] [using […]] [with hF hS]`, `svm_symexec_step h` (`+split`) | O(1) hash-table `Lean.Meta` symbolic executor naming `s₁, s₂, …`, preserving every guard, accumulating `hframe` + `hstack`. |
 | `svm_frame_close` | `Lean.Meta` BFS transitive frame-chainer closing multi-hop read preservation, read-after-write, `svm_struct`/codec reads, `accKey`/`accOwner`, `SymFrame`, `MemStackOr`, `MemBelowSpOr`, `AccMemUnchanged`, and `HdrEq` in one line. |
+
+Additional primitive rules are available through the built-in dispatch table.
+
+- `step_mulDiv64Ceil` keeps the nonzero denominator, exact ceiling quotient, and an 8-byte
+  stack bound. Supply `8 ≤ s.stackSp.toNat`.
+- `step_sysGetClock` keeps the null-pointer result or the successful guard and five clock
+  readbacks, plus the 40-byte write span. The `getClock` wrapper uses the same rule.
+- `step_sysInvokeSignedC` keeps the CPI return code and the full-state equality on failure.
+  On success it records the instruction-pointer, account-count, and privilege guards.
+  Its frame uses the runtime's `cpiWriteback` predicate.
+
+```lean
+import LeanSVM.Verify.TxForward
+import LeanSVM.Verify.SymExec
+
+open LeanSVM.Verify.TxForward LeanSVM.Verify.SymExec
+
+#check @FramedAgaveTrace
+#check @FramedAgaveTrace.refl
+#check @FramedAgaveTrace.trans
+#check @FramedAgaveTrace.commit
+#check @FramedAgaveTrace.read
+#check @FramedAgaveTrace.lookup
+#check @FramedAgaveTrace.trace
+#check @fwd_to_framedAgaveTrace
+#check @commitSlot_preserved
+#check @cpiWriteback
+#check @step_sysInvokeSignedC
+#check @step_sysGetClock
+#check @step_mulDiv64Ceil
+```

@@ -709,6 +709,13 @@ theorem commitSlot_meta {dirty : List (Fin n)} {specs : List (SlotSpec b t)}
       (postAcct b t i).executable = (b.acct i).executable :=
   ⟨h.present i hi, h.owner i hi, h.lamports i hi, h.executable i hi⟩
 
+/-- Transport any observation of a clean account through the commit. -/
+theorem commitSlot_preserved {α : Type} {dirty : List (Fin n)} {specs : List (SlotSpec b t)}
+    (h : MultiSlotPost b dirty t specs) {key : Pubkey} (clean : key ∉ dirtyKeys b dirty)
+    (read : ChainAcct → α) :
+    read ((commitTx c metas signers t).acctOrEmpty key) = read (c.acctOrEmpty key) :=
+  congrArg read (h.acct_unchanged clean)
+
 end Commit
 
 section Agave
@@ -731,6 +738,23 @@ private theorem stepWithPost (b : TxSlotBundle c metas signers ix pid n) {t : Sv
     (hs : ∀ v ∈ specs, v.slot ∈ dirty) :
     Step c (commitTx c metas signers t) signers ∧ MultiSlotPost b dirty t specs :=
   ⟨AgaveConstructiveStep.target_of_ok b hSign run, commit_dirty_and_clean rfl mem hw cover specs hs⟩
+
+private def txSignersAllowed (isOffCurve : IsOffCurvePda) (allowedSigners : Pubkey → Prop)
+    (signers : List Pubkey) : Prop :=
+  ∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k
+
+private def txSlotsWritable {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {pid : Pubkey} {n : Nat} (b : TxSlotBundle c metas signers ix pid n)
+    (dirty : List (Fin n)) : Prop :=
+  ∀ i ∈ dirty, WritableSlot b i
+
+private theorem stepWithReadback (b : TxSlotBundle c metas signers ix pid n) {t : SvmState}
+    (hSign : txSignersAllowed isOffCurve allowedSigners signers)
+    (run : prog ACC_MEM_LO b.sPre = .ok () t)
+    (mem : MemStackOr b.sPre t (dirtyData b dirty)) (hw : txSlotsWritable b dirty)
+    (cover : CommitCoverage b dirty) :
+    Step c (commitTx c metas signers t) signers ∧ MultiSlotPost b dirty t [] :=
+  stepWithPost b hSign run mem hw cover [] (fun _ h => absurd h List.not_mem_nil)
 
 theorem fwd_to_agaveStep (b : TxSlotBundle c metas signers ix pid n)
     (hSign : ∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k)
@@ -761,6 +785,54 @@ theorem fwd_to_agaveTrace_cons (b : TxSlotBundle c metas signers ix pid n)
     Trace c cEnd := by
   obtain ⟨t, step, post, slots⟩ := fwd_to_agaveStep b hSign hExec hw cover specs hs
   exact (ProgramAgaveTrace.single step).trans (next t post slots)
+
+/-- A concrete program trace that preserves account lookups at every protected key between its endpoints. -/
+structure FramedAgaveTrace (pid : Pubkey) (prog : SvmProgram) (isOffCurve : IsOffCurvePda)
+    (isProgPda allowedSigners allowedInboundPdas : Pubkey → Prop) (matcherIxGuard : ByteArray → Prop)
+    (keep : Pubkey → Prop) (c c' : Chain) : Prop where
+  trace : ProgramAgaveTrace pid prog isOffCurve isProgPda allowedSigners allowedInboundPdas matcherIxGuard c c'
+  lookup : ∀ key, keep key → c'.accts key = c.accts key
+
+variable {keep : Pubkey → Prop}
+
+local notation "FramedTrace" => FramedAgaveTrace pid prog isOffCurve isProgPda
+  allowedSigners allowedInboundPdas matcherIxGuard keep
+
+namespace FramedAgaveTrace
+
+theorem refl (c : Chain) : FramedTrace c c := ⟨.refl c, fun _ _ => rfl⟩
+
+theorem trans (first : FramedTrace cStart c) (second : FramedTrace c cEnd) :
+    FramedTrace cStart cEnd :=
+  ⟨first.trace.trans second.trace, fun k hk => (second.lookup k hk).trans (first.lookup k hk)⟩
+
+/-- Append a data-only commit, using its clean-account certificate to carry the frame. -/
+theorem commit {b : TxSlotBundle c metas signers ix pid n} {t : SvmState} {specs : List (SlotSpec b t)}
+    (prev : FramedTrace cStart c) (step : Step c (commitTx c metas signers t) signers)
+    (slots : MultiSlotPost b dirty t specs) (clean : ∀ k, keep k → k ∉ dirtyKeys b dirty) :
+    FramedTrace cStart (commitTx c metas signers t) :=
+  ⟨prev.trace.step step, fun k hk => (slots.clean k (clean k hk)).trans (prev.lookup k hk)⟩
+
+/-- Transport an observation through a sequence of framed commits. -/
+theorem read (tr : FramedTrace cStart cEnd) {key : Pubkey} (hk : keep key)
+    {α : Type} (observe : ChainAcct → α) : observe (cEnd.acctOrEmpty key) = observe (cStart.acctOrEmpty key) := by
+  unfold Chain.acctOrEmpty
+  rw [tr.lookup key hk]
+
+end FramedAgaveTrace
+
+/-- Execute and append a transaction using a certified dirty-slot set and a reusable frame on protected keys. -/
+theorem fwd_to_framedAgaveTrace {b : TxSlotBundle c metas signers ix pid n}
+    (D : DirtySlotSet b) (prev : FramedTrace cStart c)
+    (hSign : ∀ k ∈ signers, allowedSigners k ∧ ¬ isOffCurve k)
+    (hExec : ExecFramed (prog ACC_MEM_LO) b.sPre (dirtyData b D.slots) Post)
+    (clean : ∀ k, keep k → k ∉ dirtyKeys b D.slots) :
+    ∃ t, FramedTrace cStart (commitTx c metas signers t) ∧ Post () t ∧ MultiSlotPost b D.slots t [] := by
+  obtain ⟨⟨⟩, t, run, mem, _, post⟩ := hExec
+  have step := AgaveConstructiveStep.target_of_ok (isProgPda := isProgPda)
+    (allowedInboundPdas := allowedInboundPdas) (matcherIxGuard := matcherIxGuard) b hSign run
+  have slots := D.commit rfl mem [] (fun _ h => absurd h List.not_mem_nil)
+  exact ⟨t, prev.commit step slots clean, post, slots⟩
 
 end Agave
 
@@ -933,11 +1005,37 @@ private def trySolve (g : MVarId) (tac : Syntax) : TacticM Bool := do
   saved.restore
   return false
 
+/-- Use only equations whose left-hand sides occur in the obligation. In particular, an
+earlier execution certificate or state frame is never passed to the simplifier as a rewrite rule. -/
+private def relevantSimp (g : MVarId) (readback := false) : TacticM Bool := g.withContext do
+  let target ← instantiateMVars (← g.getType)
+  let mut rules := #[]
+  for decl in ← getLCtx do
+    let some (_, lhs, rhs) := decl.type.eq? | continue
+    -- Pure arithmetic and guard facts can be useful even when nested inside a comparison.
+    unless lhs != rhs && (target.find? (· == lhs)).isSome do continue
+    let term ← Term.exprToSyntax decl.toExpr
+    rules := rules.push (← `(Lean.Parser.Tactic.simpLemma| $term:term))
+  if readback then
+    trySolve g (← `(tactic| simp only [u64_add_0, logState_readU64, readU8_writeU8_same,
+      readU16_writeU16_same, readU32_writeU32_same, SvmState.readU64_writeU64_same, $rules,*] <;>
+      first | done | rfl | decide))
+  else
+    if rules.isEmpty then return false
+    trySolve g (← `(tactic| simp only [$rules,*] <;> first | done | rfl | decide | assumption | omega))
+
+private def quickProof (g : MVarId) : TacticM Bool := do
+  if ← exactLocal g then return true
+  if ← relevantSimp g then return true
+  if ← trySolve g (← `(tactic| with_reducible (first | assumption | rfl))) then return true
+  let ty ← instantiateMVars (← g.getType)
+  if !ty.hasFVar && (← trySolve g (← `(tactic| decide))) then return true
+  return false
+
 private def routine (g : MVarId) : TacticM Bool := do
+  if ← quickProof g then return true
   trySolve g (← `(tactic| first
-    | with_reducible assumption
     | assumption
-    | (with_reducible rfl)
     | (apply And.intro <;> first | rfl | assumption)
     | (simp only [*, u64_add_0] <;> first | done | assumption)
     | omega
@@ -1132,7 +1230,10 @@ private partial def evaluate (action s : Expr) (rules : Array Expr) : TacticM Ex
       noteFrame h
       let hTy ← withMainContext (certificateType h)
       let k ← evaluate (f.beta #[hTy.getArg! 4]) (hTy.getArg! 5) rules
-      return ← withMainContext (mkAppM ``bindWith #[f, h, k])
+      return ← withMainContext do
+        let kTy ← certificateType k
+        return mkAppN (mkConst ``bindWith) #[hTy.getArg! 0, kTy.getArg! 0, hTy.getArg! 1, kTy.getArg! 1,
+          hTy.getArg! 2, hTy.getArg! 3, hTy.getArg! 5, kTy.getArg! 5, hTy.getArg! 4, kTy.getArg! 4, f, h, k]
     if action.isAppOfArity ``ite 5 || action.isAppOfArity ``dite 5 then
       let c := action.getArg! 1
       let d := action.getArg! 2
@@ -1182,11 +1283,38 @@ private theorem reframe {α : Type} {W V : Ptr → Prop} {m : SolanaM α} {s t :
     (h : TxExecState W m s r t) (mem : MemStackOr s t V) : TxExecState V m s r t :=
   { h with mem }
 
-private partial def listElements (list : Expr) : MetaM (Array Expr) := do
+private partial def listConses (list : Expr) (out : Array Expr := #[]) : MetaM (Array Expr) := do
   let list ← whnfR list
   if list.isAppOfArity ``List.cons 3 then
-    return #[list.getArg! 1] ++ (← listElements list.appArg!)
-  return #[]
+    listConses list.appArg! (out.push list)
+  else
+    return out
+
+/-- Construct membership along a concrete list spine without invoking a decision procedure on indices. -/
+private def listMember? (slot : Expr) (conses : Array Expr) : MetaM (Option Expr) := do
+  for i in [:conses.size] do
+    let cons := conses[i]!
+    let head := cons.getArg! 1
+    unless ← pure (head == slot) <||> withReducible (isDefEq head slot) <||> isDefEq head slot do continue
+    let el := cons.getArg! 0
+    let mut proof := mkApp3 (mkConst ``List.mem_cons_self [Level.zero]) el slot cons.appArg!
+    for earlier in (conses.extract 0 i).reverse do
+      proof := mkAppN (mkConst ``List.mem_cons_of_mem [Level.zero])
+        #[el, earlier.getArg! 1, slot, earlier.appArg!, proof]
+    return some proof
+  return none
+
+private def slotNonDup? (b slots slot member : Expr) : MetaM (Option Expr) := do
+  for decl in ← getLCtx do
+    let .forallE _ _ (.forallE _ guard body _) _ := decl.type | continue
+    unless body.isAppOfArity ``WritableSlot 8 && body.getArg! 6 == b && body.appArg! == .bvar 1 do continue
+    let list? := if guard.isAppOfArity ``List.Mem 3 && guard.getArg! 1 == .bvar 0 then some guard.appArg!
+      else if guard.isAppOfArity ``Membership.mem 5 && guard.appArg! == .bvar 0 then some (guard.getArg! 3)
+      else none
+    let some list := list? | continue
+    unless list == slots do continue
+    return some (← mkAppM ``And.left #[mkApp2 decl.toExpr slot member])
+  return none
 
 private theorem inDirtyNat {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
     {ix : ByteArray} {pid : Pubkey} {n : Nat} {b : TxSlotBundle c metas signers ix pid n}
@@ -1218,16 +1346,20 @@ private def placeInDirty (g : MVarId) (hx : FVarId) (span : Expr) : TacticM Bool
   let lower := match offset with
     | some off => mkApp2 (mkConst ``Nat.add) (mkApp (mkConst ``UInt64.toNat) off) width
     | none => width
-  for slot in ← listElements list do
+  let conses ← listConses list
+  for cons in conses do
+    let slot := cons.getArg! 1
     let val ← mkAppM ``Fin.val #[slot]
-    unless ← isDefEq index val do continue
+    unless ← pure (index == val) <||> withReducible (isDefEq index val) <||> isDefEq index val do continue
     let some fit ← paddedFit b slot lower | continue
-    let member ← mkFreshExprSyntheticOpaqueMVar (← mkAppM ``List.Mem #[slot, list])
-    unless ← trySolve member.mvarId! (← `(tactic| svm_wire_mem)) do continue
-    let nd ← mkFreshExprSyntheticOpaqueMVar (← mkEq (← mkAppM ``TxSlotBundle.nonDup #[b, slot])
-      (mkConst ``Bool.true))
-    unless ← trySolve nd.mvarId! (← `(tactic| first | with_reducible assumption | rfl | assumption)) do
-      continue
+    let some member ← listMember? slot conses | continue
+    let nd ← match ← slotNonDup? b list slot member with
+      | some h => pure h
+      | none =>
+        let h ← mkFreshExprSyntheticOpaqueMVar (← mkEq (← mkAppM ``TxSlotBundle.nonDup #[b, slot])
+          (mkConst ``Bool.true))
+        unless ← trySolve h.mvarId! (← `(tactic| svm_wire_nonDup)) do continue
+        instantiateMVars h
     let params := (dirty.getAppArgs.extract 0 8).push slot
     let proof ← if let some off := offset then
         let rule := if natSpan then ``inDirtyNat else ``in_dirtyData_padded
@@ -1239,37 +1371,92 @@ private def placeInDirty (g : MVarId) (hx : FVarId) (span : Expr) : TacticM Bool
     return true
   return false
 
-private partial def placeSpan (g : MVarId) (hx : FVarId) : TacticM Unit := g.withContext do
-  let ty := (← instantiateMVars (← hx.getDecl).type).headBeta.consumeMData
-  if ty.isAppOfArity ``Or 2 then
-    for branch in ← g.cases hx do
-      placeSpan branch.mvarId branch.fields[0]!.fvarId!
-    return
-  let h ← Term.exprToSyntax (.fvar hx)
-  if ty.isConstOf ``False then
-    if ← trySolve g (← `(tactic| exact False.elim $h)) then return
-  if ← trySolve g (← `(tactic| exact Or.inr $h)) then return
-  if ← placeInDirty g hx ty then return
-  if ← trySolve g (← `(tactic| exact Or.inl (by svm_wire_arith))) then return
-  if ← trySolve g (← `(tactic| right; first | svm_dirty_sub | solve_by_elim)) then return
-  throwError "forward frame cannot place the write footprint{indentExpr ty}"
+private partial def placeSpan (hx : Expr) (span target : Expr) : TacticM Expr := do
+  let span := span.headBeta.consumeMData
+  if span.isAppOfArity ``Or 2 then
+    let l ← withLocalDeclD `write span.appFn!.appArg! fun h => do
+      mkLambdaFVars #[h] (← placeSpan h span.appFn!.appArg! target)
+    let r ← withLocalDeclD `write span.appArg! fun h => do
+      mkLambdaFVars #[h] (← placeSpan h span.appArg! target)
+    return mkAppN (mkConst ``Or.elim) (span.getAppArgs ++ #[target, hx, l, r])
+  if span.isConstOf ``False then
+    return mkApp2 (mkConst ``False.elim [Level.zero]) target hx
+  if ← pure (span == target.appArg!) <||> withReducible (isDefEq span target.appArg!) then
+    return mkApp3 (mkConst ``Or.inr) (target.getArg! 0) target.appArg! hx
+  let proof ← mkFreshExprSyntheticOpaqueMVar target
+  let g := proof.mvarId!
+  if ← placeInDirty g hx.fvarId! span then return ← instantiateMVars proof
+  let h ← Term.exprToSyntax hx
+  if ← trySolve g (← `(tactic| first
+    | exact Or.inr $h
+    | exact Or.inl (by svm_wire_arith)
+    | (right; first | svm_dirty_sub | solve_by_elim))) then
+    return ← instantiateMVars proof
+  throwError "forward frame cannot place the write footprint{indentExpr span}"
 
 private def fitMemory (cert target : Expr) : TacticM Expr := withMainContext do
   let ty ← certificateType cert
   let mem ← mkAppM ``TxExecState.mem #[cert]
   if ← withReducible (isDefEq (ty.getArg! 1) target) then return mem
-  let lemma ← mkConstWithFreshMVarLevels ``WireAuto.MemStackOr.weaken_stack
-  let (args, _, _) ← forallMetaTelescope (← inferType lemma)
-  for (m, e) in args.zip #[ty.getArg! 3, ty.getArg! 5, ty.getArg! 1, target] do
-    m.mvarId!.assign e
-  let (vars, sub) ← args[4]!.mvarId!.introN 2
-  placeSpan sub vars[1]!
-  args[5]!.mvarId!.assign mem
-  instantiateMVars (mkAppN lemma args)
+  let W := ty.getArg! 1
+  let sub ← withLocalDeclD `addr (mkConst ``Ptr) fun x => do
+    let span := W.beta #[x]
+    let addrNat := mkApp (mkConst ``UInt64.toNat) x
+    let stackEnd := mkApp (mkConst ``UInt64.toNat) (mkConst ``STACK_MEM_HI)
+    let goal := mkApp2 (mkConst ``Or) (mkApp2 (mkConst ``Nat.lt) addrNat stackEnd) (target.beta #[x])
+    withLocalDeclD `write span fun h => do
+      mkLambdaFVars #[x, h] (← placeSpan h span goal)
+  return mkAppN (mkConst ``WireAuto.MemStackOr.weaken_stack) #[ty.getArg! 3, ty.getArg! 5, W, target, sub, mem]
 
-private def tryPost (g : MVarId) : TacticM Unit := do
+/-- Match the last write by its address, before a simplifier can descend into the state. -/
+private def readAfterWrite? (read : Expr) : MetaM (Option (Expr × Expr)) := do
+  unless read.getAppNumArgs == 2 do return none
+  let rule ← match read.getAppFn.constName? with
+    | some ``SvmState.readU8 => pure (some (``SvmState.writeU8, ``readU8_writeU8_same))
+    | some ``SvmState.readU16 => pure (some (``SvmState.writeU16, ``readU16_writeU16_same))
+    | some ``SvmState.readU32 => pure (some (``SvmState.writeU32, ``readU32_writeU32_same))
+    | some ``SvmState.readU64 => pure (some (``SvmState.writeU64, ``SvmState.readU64_writeU64_same))
+    | _ => pure none
+  let some (write, rule) := rule | return none
+  let state := read.getArg! 0
+  unless state.isAppOfArity write 3 do return none
+  let addr := read.appArg!
+  let written := state.getArg! 1
+  let mut base := addr
+  let mut addrEq := none
+  if addr.isAppOfArity ``HAdd.hAdd 6 then
+    if ← withReducible (isDefEq addr.appArg! (mkApp (mkConst ``UInt64.ofNat) (mkNatLit 0))) then
+      base := addr.getArg! 4
+      addrEq := some (← mkCongrArg read.appFn! (mkApp (mkConst ``u64_add_0) base))
+  let sameAddr ← if let (some (b, i), some (b', j)) := (slotDataIndex? base, slotDataIndex? written) then
+      pure (b == b') <&&> isDefEq i j
+    else withReducible (isDefEq base written)
+  unless sameAddr do return none
+  let same := mkAppN (mkConst rule) state.getAppArgs
+  let proof ← match addrEq with
+    | some h => mkEqTrans h same
+    | none => pure same
+  return some (proof, state.appArg!)
+
+private def tryPost (g : MVarId) : TacticM Unit := g.withContext do
+  if ← exactLocal g then return
   let saved ← saveState
   try
+    if let some (_, lhs, rhs) := (← instantiateMVars (← g.getType)).eq? then
+      if let some (eq, value) ← readAfterWrite? lhs then
+        let next ← mkFreshExprSyntheticOpaqueMVar (← mkEq value rhs)
+        let proof ← mkEqTrans eq next
+        g.assign proof
+        setGoals ((← getGoals).map fun goal => if goal == g then next.mvarId! else goal)
+        let afterRead ← saveState
+        try
+          discard (quickProof next.mvarId!)
+        catch _ => afterRead.restore
+        return
+  catch _ => pure ()
+  saved.restore
+  try
+    if ← relevantSimp g (readback := true) then return
     if ← trySolve g (← `(tactic| simp only [*, u64_add_0, logState_readU64, readU8_writeU8_same,
         readU16_writeU16_same, readU32_writeU32_same, SvmState.readU64_writeU64_same])) then return
     discard (closeReads g)
@@ -1279,19 +1466,31 @@ private partial def finish (cert : Expr) : TacticM Unit := withMainContext do
   let g ← getMainGoal
   let ty := (← instantiateMVars (← g.getType)).headBeta.consumeMData
   let ct ← certificateType cert
-  let run ← Term.exprToSyntax (← mkAppM ``TxExecState.run #[cert])
+  let run := mkAppN (mkConst ``TxExecState.run) (ct.getAppArgs ++ #[cert])
   if ty.isAppOf ``Eq then
-    evalTactic (← `(tactic| first | exact $run | rw [show _ from $run]))
-    if let next :: _ ← getUnsolvedGoals then tryPost next
-  else if ty.isAppOf ``ExecOk then
-    evalTactic (← `(tactic| refine ExecOk.of_eq $run ?_))
-    tryPost (← getMainGoal)
-  else if ty.isAppOf ``ExecFramed then
-    let mem ← Term.exprToSyntax (← fitMemory cert (ty.getArg! 3))
-    evalTactic (← `(tactic| refine ExecFramed.of_eq $run $mem ?_ ?_))
-    let [sp, post] ← getUnsolvedGoals | throwError "unexpected framed postcondition goals"
-    unless ← trySolve sp (← `(tactic| rfl)) do solve sp
-    tryPost post
+    if ← withReducible (isDefEq ty (← inferType run)) then
+      g.assign run
+      replaceMainGoal []
+    else
+      let run ← Term.exprToSyntax run
+      evalTactic (← `(tactic| first | exact $run | rw [show _ from $run]))
+      if let next :: _ ← getUnsolvedGoals then tryPost next
+  else if ty.isAppOf ``ExecOk || ty.isAppOf ``ExecFramed then
+    let s := ct.getArg! 3
+    let r := ct.getArg! 4
+    let t := ct.getArg! 5
+    let post ← mkFreshExprSyntheticOpaqueMVar (ty.appArg!.beta #[r, t])
+    if ty.isAppOf ``ExecOk then
+      g.assign (mkAppN (mkConst ``ExecOk.of_eq) (ty.getAppArgs ++ #[r, t, run, post]))
+    else
+      let mem ← fitMemory cert (ty.getArg! 3)
+      let stackSp := mkConst ``SvmState.stackSp
+      let sp ← mkFreshExprSyntheticOpaqueMVar (← mkEq (mkApp stackSp t) (mkApp stackSp s))
+      unless ← trySolve sp.mvarId! (← `(tactic| rfl)) do solve sp.mvarId!
+      g.assign (mkAppN (mkConst ``ExecFramed.of_eq)
+        (ty.getAppArgs ++ #[r, t, run, mem, ← instantiateMVars sp, post]))
+    replaceMainGoal [post.mvarId!]
+    tryPost post.mvarId!
   else if ty.isAppOf ``TxExecState then
     let mem ← fitMemory cert (ty.getArg! 1)
     let proof ← Term.exprToSyntax (← mkAppM ``reframe #[cert, mem])
@@ -1455,29 +1654,78 @@ private def requireProof (ty : Expr) (tac : Syntax) : TacticM Expr := do
     throwError "transaction compilation needs a proof of{indentExpr ty}"
   instantiateMVars h
 
-private partial def commitPost (slots : Ident) : TacticM Unit := do
+private def solveCommitEq (g : MVarId) (lhs rhs proof : Expr) : TacticM Unit := g.withContext do
+  let some (_, source, mid) := (← inferType proof).headBeta.consumeMData.eq? |
+    throwError "expected a commit readback equation"
+  unless ← pure (source == lhs) <||> withReducible (isDefEq source lhs) do
+    unless ← isDefEq source lhs do throwError "commit readback addresses do not match"
+  if ← pure (mid == rhs) <||> withReducible (isDefEq mid rhs) then
+    g.assign proof
+    replaceMainGoal []
+  else
+    let next ← mkFreshExprSyntheticOpaqueMVar (← mkEq mid rhs)
+    g.assign (← mkEqTrans proof next)
+    replaceMainGoal [next.mvarId!]
+    tryPost next.mvarId!
+
+private def committedSlot? (data : Expr) : Option Expr := do
+  guard (data.isAppOfArity ``ChainAcct.data 1)
+  let account := data.appArg!
+  guard (account.isAppOfArity ``Chain.acctOrEmpty 2)
+  let key := account.appArg!
+  guard (key.isAppOfArity ``TxSlotBundle.key 8)
+  return key.appArg!
+
+private def commitMember (slot list : Expr) : TacticM Expr := do
+  match ← listMember? slot (← listConses list) with
+  | some h => pure h
+  | none => requireProof (← mkAppM ``List.Mem #[slot, list]) (← `(tactic| svm_wire_mem))
+
+private def commitRead (slots lhs : Expr) (reader : Name) : TacticM Expr := do
+  let isStruct := reader == ``commitSlot_readStruct
+  unless lhs.getAppNumArgs == (if isStruct then 3 else 2) do throwError "expected a fully applied reader"
+  let data := if isStruct then lhs.appArg! else lhs.appFn!.appArg!
+  let some slot := committedSlot? data | throwError "expected committed bundle slot data"
+  let params := (← inferType slots).headBeta.consumeMData.getAppArgs
+  let member ← commitMember slot params[7]!
+  let h := mkAppN (mkConst ``MultiSlotPost.readback) (params ++ #[slots, slot, member])
+  let params := (params.extract 0 7).push params[8]! |>.push slot
+  let partialProof ← if isStruct then
+      pure <| mkAppN (mkConst reader) (params ++ #[h, lhs.getArg! 0, lhs.getArg! 1])
+    else
+      let index := lhs.appArg!
+      let off := if index.isAppOfArity ``UInt64.toNat 1 then index.appArg!
+        else mkApp (mkConst ``UInt64.ofNat) index
+      pure <| mkAppN (mkConst reader) (params ++ #[off, h])
+  let proofType := (← inferType partialProof).headBeta.consumeMData
+  if !proofType.isForall then throwError "expected a commit field fit condition"
+  let fit ← requireProof proofType.bindingDomain! (← `(tactic| first
+    | (simp only [*, UInt64.toNat_ofNat', UInt64.reduceToNat] <;> decide)
+    | svm_wire_arith))
+  return mkApp partialProof fit
+
+private partial def commitPost (slots : Expr) : TacticM Unit := withMainContext do
   let g ← getMainGoal
   let ty := (← instantiateMVars (← g.getType)).headBeta.consumeMData
-  if ty.isAppOf ``And then
-    evalTactic (← `(tactic| constructor))
-    let [l, r] ← getUnsolvedGoals | throwError "unexpected commit postcondition"
-    setGoals [l]
+  if ty.isAppOfArity ``And 2 then
+    let l ← mkFreshExprSyntheticOpaqueMVar (ty.getArg! 0)
+    let r ← mkFreshExprSyntheticOpaqueMVar ty.appArg!
+    g.assign (mkAppN (mkConst ``And.intro) (ty.getAppArgs ++ #[l, r]))
+    setGoals [l.mvarId!]
     commitPost slots
     let gs ← getUnsolvedGoals
-    setGoals [r]
+    setGoals [r.mvarId!]
     commitPost slots
     setGoals (gs ++ (← getUnsolvedGoals))
     return
   if ty.isAppOf ``CleanAccounts then
-    if ← trySolve g (← `(tactic| exact ($slots:ident).clean)) then return
-  if let some (_, lhs, _) := ty.eq? then
+    let proof ← mkAppM ``MultiSlotPost.clean #[slots]
+    if ← isDefEq ty (← inferType proof) then
+      g.assign proof
+      replaceMainGoal []
+      return
+  if let some (_, lhs, rhs) := ty.eq? then
     let lhs := lhs.headBeta.consumeMData
-    if lhs.isAppOf ``Chain.accts then
-      if ← trySolve g (← `(tactic| first
-        | exact ($slots:ident).clean _ (by first | assumption | decide | (simp [dirtyKeys, *]; done))
-        | exact ($slots:ident).present _ (by svm_wire_mem))) then return
-    if lhs.isAppOf ``ByteArray.size then
-      if ← trySolve g (← `(tactic| exact ($slots:ident).dataLen _ (by svm_wire_mem))) then return
     let reader := match lhs.getAppFn.constName? with
       | some ``byteArrayRead => some ``commitSlot_readU8
       | some ``byteArrayReadU16 => some ``commitSlot_readU16
@@ -1489,57 +1737,55 @@ private partial def commitPost (slots : Ident) : TacticM Unit := do
     if let some reader := reader then
       let saved ← saveState
       try
-        let proof ← withMainContext do
-          let data := if reader == ``commitSlot_readStruct then lhs.appArg! else lhs.appFn!.appArg!
-          unless data.isAppOfArity ``ChainAcct.data 1 do throwError "expected a committed account"
-          let account := data.appArg!
-          unless account.isAppOfArity ``Chain.acctOrEmpty 2 do throwError "expected a committed account"
-          let key := account.appArg!
-          unless key.isAppOfArity ``TxSlotBundle.key 8 do throwError "expected a bundle slot key"
-          let slot := key.appArg!
-          let slots := (← getLocalDeclFromUserName slots.getId).toExpr
-          let slotsTy := (← inferType slots).headBeta.consumeMData
-          let slotsTy ← if slotsTy.isAppOfArity ``MultiSlotPost 10 then pure slotsTy else whnfCore slotsTy
-          unless slotsTy.isAppOfArity ``MultiSlotPost 10 do
-            throwError "expected a multi-slot postcondition{indentExpr slotsTy}"
-          let member ← requireProof (← mkAppM ``List.Mem #[slot, slotsTy.getArg! 7])
-            (← `(tactic| svm_wire_mem))
-          let h ← mkAppM ``MultiSlotPost.readback #[slots, slot, member]
-          let hTy := (← inferType h).headBeta.consumeMData
-          unless hTy.isAppOfArity ``SlotReadback 9 do
-            throwError "expected a slot readback{indentExpr hTy}"
-          let params := hTy.getAppArgs
-          let partialProof ← if reader == ``commitSlot_readStruct then
-              mkAppOptM reader ((params.map some) ++ #[some h, some (lhs.getArg! 0), some (lhs.getArg! 1)])
-            else
-              let index := lhs.appArg!
-              let off ← if index.isAppOfArity ``UInt64.toNat 1 then pure index.appArg!
-                else mkAppM ``UInt64.ofNat #[index]
-              pure (mkAppN (mkConst reader) (params ++ #[off, h]))
-          let proofType ← whnf (← inferType partialProof)
-          if !proofType.isForall then throwError "expected a commit field fit condition"
-          let fit ← requireProof proofType.bindingDomain! (← `(tactic| first
-            | (simp only [*, UInt64.toNat_ofNat', UInt64.reduceToNat] <;> decide)
-            | svm_wire_arith))
-          pure (mkApp partialProof fit)
-        g.withContext do
-          let some (_, source, mid) := (← inferType proof).headBeta.consumeMData.eq? |
-            throwError "expected a commit readback equation"
-          unless ← isDefEq source lhs do
-            throwError "commit readback addresses do not match"
-          let rhs := ty.appArg!
-          let next ← mkFreshExprSyntheticOpaqueMVar (← mkEq mid rhs)
-          g.assign (← mkEqTrans proof next)
-          setGoals [next.mvarId!]
+        solveCommitEq g lhs rhs (← commitRead slots lhs reader)
         return
-      catch _ =>
-        saved.restore
+      catch _ => saved.restore
+    let params := (← inferType slots).headBeta.consumeMData.getAppArgs
+    if lhs.isAppOfArity ``Chain.accts 2 then
+      let key := lhs.appArg!
+      if key.isAppOfArity ``TxSlotBundle.key 8 && !rhs.isAppOf ``Chain.accts then
+        let saved ← saveState
+        try
+          let i := key.appArg!
+          let member ← commitMember i params[7]!
+          let proof := mkAppN (mkConst ``MultiSlotPost.present) (params ++ #[slots, i, member])
+          solveCommitEq g lhs rhs proof
+          return
+        catch _ => saved.restore
+      let saved ← saveState
+      try
+        let disjoint ← mkAppM ``dirtyKeys #[params[6]!, params[7]!]
+        let notMem := mkApp (mkConst ``Not) (← mkAppM ``List.Mem #[key, disjoint])
+        let h ← requireProof notMem (← `(tactic| first | with_reducible assumption | assumption | decide |
+          (simp [dirtyKeys, *]; done)))
+        let proof := mkAppN (mkConst ``MultiSlotPost.clean) (params ++ #[slots, key, h])
+        solveCommitEq g lhs rhs proof
+        return
+      catch _ => saved.restore
+    if lhs.isAppOfArity ``ByteArray.size 1 then
+      if let some i := committedSlot? lhs.appArg! then
+        let saved ← saveState
+        try
+          let member ← commitMember i params[7]!
+          let proof := mkAppN (mkConst ``MultiSlotPost.dataLen) (params ++ #[slots, i, member])
+          solveCommitEq g lhs rhs proof
+          return
+        catch _ => saved.restore
+      -- Permit definitionally equal account expressions without forcing them through the hot path.
+      let saved ← saveState
+      try
+        let post ← Term.exprToSyntax slots
+        if ← trySolve g (← `(tactic| exact MultiSlotPost.dataLen $post _ (by svm_wire_mem))) then
+          replaceMainGoal []
+          return
+      catch _ => pure ()
+      saved.restore
   tryPost g
 
 private def compileStep (bundleSyntax : Term) (dirtySyntax : Option Term) (rulesSyntax : Array Term) :
     TacticM Unit := closeScope <| withMainContext do
   let bundle ← elabTerm bundleSyntax none
-  let bs ← inferType bundle
+  let bs ← whnfR (← inferType bundle)
   unless bs.isAppOfArity ``TxSlotBundle 6 do throwError "svm_tx_step expects a TxSlotBundle"
   let ty ← stepType (← (← getMainGoal).getType)
   let args := ty.getAppArgs
@@ -1563,40 +1809,52 @@ private def compileStep (bundleSyntax : Term) (dirtySyntax : Option Term) (rules
   withMainContext do
     let ct ← certificateType cert
     let t := ct.getArg! 5
-    let run ← Term.exprToSyntax (← mkAppM ``TxExecState.run #[cert])
-    let mem ← Term.exprToSyntax (← fitMemory cert (← mkAppM ``dirtyData #[bundle, dirty]))
-    let b ← Term.exprToSyntax bundle
-    let hCover ← Term.exprToSyntax cover
-    let committed ← mkAppM ``commitTx #[bs.getArg! 0, bs.getArg! 1, bs.getArg! 2, t]
-    let step ← Term.exprToSyntax (mkAppN ty.getAppFn (args.set! 8 committed))
-    let slots ← mkAppM ``MultiSlotPost #[bundle, dirty, t,
-      ← elabTerm (← `(term| [])) (some (← mkAppM ``List #[← mkAppM ``SlotSpec #[bundle, t]]))]
-    let slotsTy ← Term.exprToSyntax slots
-    let pair := mkIdent (← mkFreshUserName `forwardCommit)
-    let post := mkIdent (← mkFreshUserName `forwardSlots)
-    evalTactic (← `(tactic| have $pair : $step ∧ $slotsTy := by
-      exact stepWithPost $b (by first | assumption | simp [*]) $run
-        $mem
-        (by svm_wire_writable) $hCover [] (fun _ h => absurd h List.not_mem_nil)))
-    let target ← instantiateMVars (← (← getMainGoal).getType)
-    let head ← if target.isAppOf ``Exists || target.isAppOf ``ProgramAgaveStep then pure target else whnf target
-    if head.isAppOf ``Exists then
-      let w ← Term.exprToSyntax committed
-      evalTactic (← `(tactic| refine ⟨$w, ($pair:ident).1, ?_⟩))
-      evalTactic (← `(tactic| have $post := ($pair:ident).2))
-      commitPost post
-    else
-      evalTactic (← `(tactic| exact ($pair:ident).1))
+    let run ← mkAppM ``TxExecState.run #[cert]
+    let mem ← fitMemory cert (← mkAppM ``dirtyData #[bundle, dirty])
+    let committed := mkAppN (mkConst ``commitTx) #[bs.getArg! 0, bs.getArg! 1, bs.getArg! 2, t]
+    let sign := mkAppN (mkConst ``txSignersAllowed) #[args[2]!, args[4]!, args[9]!]
+    let hSign ← requireProof (← whnfCore sign) (← `(tactic| first | assumption | simp [*]))
+    let writable := mkAppN (mkConst ``txSlotsWritable) (bs.getAppArgs ++ #[bundle, dirty])
+    let hw ← requireProof (← whnfCore writable) (← `(tactic| svm_wire_writable))
+    let pair := mkAppN (mkConst ``stepWithReadback)
+      (bs.getAppArgs ++ args.extract 1 7 ++ #[dirty, bundle, t, hSign, run, mem, hw, cover])
+    let step ← mkAppM ``And.left #[pair]
+    let g ← getMainGoal
+    let target ← instantiateMVars (← g.getType)
+    let target ← if target.isAppOf ``Exists || target.isAppOf ``ProgramAgaveStep then pure target else whnf target
+    if target.isAppOfArity ``Exists 2 then
+      let post := target.appArg!.beta #[committed]
+      let post ← if post.isAppOfArity ``And 2 || post.isAppOf ``ProgramAgaveStep then pure post else whnf post
+      if post.isAppOfArity ``And 2 then
+        unless ← isDefEq (post.getArg! 0) (← inferType step) do
+          throwError "compiled transaction does not match the requested step"
+        let next ← mkFreshExprSyntheticOpaqueMVar post.appArg!
+        let both := mkAppN (mkConst ``And.intro) (post.getAppArgs ++ #[step, next])
+        g.assign (mkAppN (mkConst ``Exists.intro [Level.one]) (target.getAppArgs ++ #[committed, both]))
+        replaceMainGoal [next.mvarId!]
+        commitPost (← mkAppM ``And.right #[pair])
+        return
+      if ← isDefEq post (← inferType step) then
+        g.assign (mkAppN (mkConst ``Exists.intro [Level.one]) (target.getAppArgs ++ #[committed, step]))
+        replaceMainGoal []
+        return
+    unless ← isDefEq target (← inferType step) do
+      throwError "compiled transaction does not match the requested step"
+    g.assign step
+    replaceMainGoal []
 
 /-- Compile a target transaction, inferring the dirty list from a local coverage proof when present. -/
 elab "svm_tx_step" b:term : tactic => compileStep b none #[]
 
 elab "svm_tx_step" b:term " using " "[" specs:term,* "]" : tactic => compileStep b none specs.getElems
 
-elab "svm_tx_step" b:term " dirty " d:term : tactic => compileStep b (some d) #[]
+private def termBeforeDirty := Parser.withForbidden "dirty" Parser.termParser
 
-elab "svm_tx_step" b:term " dirty " d:term " using " "[" specs:term,* "]" : tactic =>
-  compileStep b (some d) specs.getElems
+elab (priority := high) "svm_tx_step" b:termBeforeDirty &" dirty " d:term : tactic =>
+  compileStep ⟨b.raw⟩ (some d) #[]
+
+elab (priority := high) "svm_tx_step" b:termBeforeDirty &" dirty " d:term " using " "[" specs:term,* "]" : tactic =>
+  compileStep ⟨b.raw⟩ (some d) specs.getElems
 
 end Tactics
 
@@ -1766,12 +2024,16 @@ private theorem tickCounterExec {c : Chain} (b : TxSlotBundle c traceMetas [] op
     simpa only [u64_add_0, traceSlot, TxSlotBundle.dataPtr] using
       (pre_u8_eq b nd (off := 0) (by rw [size]; decide)).symm.trans pre
   svm_fwd
-  all_goals simp only [readU8_writeU8_same, hRead]
+  all_goals simp only [hRead]
 
-private theorem advanceCounter {c : Chain} (trace : Reachable genesis c)
+private abbrev CounterFrame :=
+  FramedAgaveTrace programId tickCounter (fun _ => False) (fun _ => False) (fun _ => False)
+    (fun _ => False) (fun _ => True) (· = ownerKey)
+
+private theorem advanceCounter {c : Chain} (trace : CounterFrame genesis c)
     (size : (c.acctOrEmpty vaultKey).data.size = 17) (old : UInt8)
     (pre : byteArrayRead (c.acctOrEmpty vaultKey).data 0 = old) :
-    ∃ c', Reachable genesis c' ∧ (c'.acctOrEmpty vaultKey).data.size = 17 ∧
+    ∃ c', CounterFrame genesis c' ∧ (c'.acctOrEmpty vaultKey).data.size = 17 ∧
       byteArrayRead (c'.acctOrEmpty vaultKey).data 0 = old + 1 := by
   let b : TxSlotBundle c traceMetas [] opcode programId traceMetas.length :=
     mkBundle (by decide) (by decide) (by decide) (by
@@ -1786,8 +2048,12 @@ private theorem advanceCounter {c : Chain} (trace : Reachable genesis c)
     intro i
     right; right
     exact List.mem_singleton.mpr (Fin.ext (by have hi := i.isLt; change i.val < 1 at hi; change i.val = 0; omega)))
-  obtain ⟨t, hTrace, hWord, hSlots⟩ := fwd_to_agaveTrace_snoc b trace (by simp)
-    (tickCounterExec b rfl old size pre) hw cover (fun _ => []) (by simp)
+  have clean : ∀ k, k = ownerKey → k ∉ dirtyKeys b [traceSlot] := by
+    rintro _ rfl
+    change ownerKey ∉ [vaultKey]
+    decide
+  obtain ⟨t, hTrace, hWord, hSlots⟩ := fwd_to_framedAgaveTrace ⟨[traceSlot], hw, cover⟩ trace
+    (by simp) (tickCounterExec b rfl old size pre) clean
   have slot := hSlots.readback traceSlot (by simp)
   refine ⟨commitTx c traceMetas [] t, hTrace, (commitSlot_dataSize slot).trans size, ?_⟩
   have fit : (0 : UInt64).toNat + 1 ≤ (b.acct traceSlot).data.size := by
@@ -1797,13 +2063,92 @@ private theorem advanceCounter {c : Chain} (trace : Reachable genesis c)
   exact (commitSlot_readU8 slot (off := 0) fit).trans (by
     simpa only [u64_add_0, traceSlot, TxSlotBundle.dataPtr] using hWord)
 
-private theorem twoTransactions :
-    ∃ c', Reachable genesis c' ∧ byteArrayRead (c'.acctOrEmpty vaultKey).data 0 = 44 := by
-  obtain ⟨_, hFirst, hSize, hByte⟩ := advanceCounter (.refl genesis) rfl 42 rfl
-  obtain ⟨c', hSecond, _, hFinal⟩ := advanceCounter hFirst hSize 43 hByte
-  exact ⟨c', hSecond, hFinal⟩
+private theorem fiveTransactions :
+    ∃ c', Reachable genesis c' ∧ byteArrayRead (c'.acctOrEmpty vaultKey).data 0 = 47 ∧
+      (c'.acctOrEmpty ownerKey).lamports = (genesis.acctOrEmpty ownerKey).lamports := by
+  obtain ⟨_, tr₁, sz₁, v₁⟩ := advanceCounter (.refl genesis) rfl 42 rfl
+  obtain ⟨_, tr₂, sz₂, v₂⟩ := advanceCounter tr₁ sz₁ 43 v₁
+  obtain ⟨_, tr₃, sz₃, v₃⟩ := advanceCounter tr₂ sz₂ 44 v₂
+  obtain ⟨_, tr₄, sz₄, v₄⟩ := advanceCounter tr₃ sz₃ 45 v₃
+  obtain ⟨c', tr₅, _, v₅⟩ := advanceCounter tr₄ sz₄ 46 v₄
+  exact ⟨c', tr₅.trace, v₅, tr₅.read rfl ChainAcct.lamports⟩
 
 end SelfTest
+
+namespace HeartbeatTest
+
+open Lean Elab Tactic in
+local elab "check_tx_heartbeat_budget" t:tactic : tactic => do
+  let start ← IO.getNumHeartbeats
+  evalTactic t
+  let used := ((← IO.getNumHeartbeats) - start) / 1000
+  if used ≥ 50000 then
+    throwError "transaction tactic used {used} heartbeats (limit: 50000)"
+
+private def key (n : UInt64) : Pubkey := ⟨n, 0, 0, 0⟩
+private def payer := key 1
+private def pid := key 7
+private abbrev metas := mkMetas [(payer, false), (key 2, true), (key 3, true), (key 4, true),
+  (key 5, true), (key 6, false)]
+private def ix := mkIx1 1
+private def sigs := [payer]
+private abbrev Slot := Fin metas.length
+
+private abbrev writes : List Slot := [⟨1, by decide⟩, ⟨2, by decide⟩, ⟨3, by decide⟩, ⟨4, by decide⟩]
+private def handler (input : Ptr) : SolanaM Unit := do
+  let (auth, src, dst, stats, fees, cfg, _, _) ← Input.parseStrict6 input
+  checkSigner auth
+  checkWritable src
+  checkWritable dst
+  checkWritable stats
+  checkWritable fees
+  let rate ← rawLoadU8 (AccountView.dataPtr cfg)
+  SolanaM.require (rate == 3) 1
+  let a ← rawLoadU8 (AccountView.dataPtr src)
+  let b ← rawLoadU8 (AccountView.dataPtr dst)
+  let f ← rawLoadU8 (AccountView.dataPtr fees)
+  let n ← rawLoadU8 (AccountView.dataPtr stats)
+  let a' ← checkedSub64 a.toUInt64 rate.toUInt64
+  let b' ← checkedAdd64 b.toUInt64 2
+  let f' ← checkedAdd64 f.toUInt64 1
+  let n' ← checkedAdd64 n.toUInt64 1
+  rawStoreU8 (AccountView.dataPtr src) a'.toUInt8
+  rawStoreU8 (AccountView.dataPtr dst) b'.toUInt8
+  rawStoreU8 (AccountView.dataPtr fees) f'.toUInt8
+  rawStoreU8 (AccountView.dataPtr stats) n'.toUInt8
+
+private abbrev Step :=
+  ProgramAgaveStep pid handler (fun _ => False) (fun _ => False) (· = payer)
+    (fun _ => False) (fun _ => True)
+
+/-- Twenty handler actions, four dirty slots, and byte, length, and clean-account readbacks. -/
+private theorem sixAccountTransaction {c : Chain} (b : TxSlotBundle c metas sigs ix pid metas.length)
+    (dirty : CommitCoverage b writes)
+    (writable : ∀ i ∈ writes, WritableSlot b i)
+    (nd : ∀ j : Slot, j.val < 6 → b.nonDup j = true)
+    (signer : b.sPre.readU8 (b.slotPtr 0 + ABI.accIsSignerOffset) ≠ 0)
+    (w1 : b.sPre.readU8 (b.slotPtr 1 + ABI.accIsWritableOffset) ≠ 0)
+    (w2 : b.sPre.readU8 (b.slotPtr 2 + ABI.accIsWritableOffset) ≠ 0)
+    (w3 : b.sPre.readU8 (b.slotPtr 3 + ABI.accIsWritableOffset) ≠ 0)
+    (w4 : b.sPre.readU8 (b.slotPtr 4 + ABI.accIsWritableOffset) ≠ 0)
+    (rate : b.sPre.readU8 (AccountView.dataPtr (b.slotPtr 5)) = 3)
+    (src : b.sPre.readU8 (AccountView.dataPtr (b.slotPtr 1)) = 10)
+    (dst : b.sPre.readU8 (AccountView.dataPtr (b.slotPtr 2)) = 20)
+    (stats : b.sPre.readU8 (AccountView.dataPtr (b.slotPtr 3)) = 30)
+    (fees : b.sPre.readU8 (AccountView.dataPtr (b.slotPtr 4)) = 40)
+    (size : ∀ i : Slot, 1 ≤ (b.acct i).data.size) :
+    ∃ c', Step c c' sigs ∧
+      byteArrayRead (c'.acctOrEmpty (b.key (⟨3, by decide⟩ : Slot))).data 0 = 31 ∧
+      (c'.acctOrEmpty (b.key (⟨1, by decide⟩ : Slot))).data.size = (b.acct ⟨1, by decide⟩).data.size ∧
+      c'.accts payer = c.accts payer := by
+  have fit : 1 ≤ (b.acct (⟨3, by decide⟩ : Slot)).data.size := size ⟨3, by decide⟩
+  have hSign : ∀ k ∈ sigs, k = payer ∧ ¬ False := by simp [sigs]
+  have hClean : payer ∉ dirtyKeys b writes := by
+    change payer ∉ [key 2, key 3, key 4, key 5]
+    decide
+  check_tx_heartbeat_budget svm_tx_step b dirty writes using []
+
+end HeartbeatTest
 
 #eval Hygiene.auditNamespace "LeanSVM.Verify.TxForward."
 

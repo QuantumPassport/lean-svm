@@ -662,6 +662,23 @@ theorem step_mulDiv64 {a b d : UInt64} {f : UInt64 → SolanaM β} (hRoom : 8 �
       (try rw [u64_sub_toNat_noWrap (by rw [h8]; exact hRoom), h8]) <;> omega
   exact ⟨q, s₁, h1, hd, hq, SymFrame.of_mulDiv64 hRoom h1, hStep, h2⟩
 
+/-- Ceil division keeps the exact quotient and uses at most eight bytes below the original stack pointer. -/
+theorem step_mulDiv64Ceil {a b d : UInt64} {f : UInt64 → SolanaM β} (hRoom : 8 ≤ s.stackSp.toNat)
+    (h : (Math.mulDiv64Ceil a b d >>= f) s = .ok r s') :
+    ∃ q s₁, Math.mulDiv64Ceil a b d s = .ok q s₁ ∧ 0 < d.toNat ∧
+      q.toNat = (a.toNat * b.toNat + d.toNat - 1) / d.toNat ∧ SymFrame (fun _ => False) s s₁ ∧
+      MathSpecs.StackStep s s₁ 8 ∧ f q s₁ = .ok r s' := by
+  obtain ⟨q, s₁, run, next⟩ := (bind_ok_iff _ f r s s').mp h
+  obtain ⟨hd, hq, sp, mem⟩ := Math.mulDiv64Ceil_ok_spec a b d q s s₁ hRoom run
+  have h8 : (8 : UInt64).toNat = 8 := rfl
+  have hStep : MathSpecs.StackStep s s₁ 8 := by
+    rcases sp with sp | sp <;> refine ⟨?_, ?_⟩ <;> rw [sp] <;>
+      (try rw [u64_sub_toNat_noWrap (by rw [h8]; exact hRoom), h8]) <;> omega
+  have frame : SymFrame (fun _ => False) s s₁ :=
+    ⟨fun x hx => mem x (Or.inr (UInt64.le_iff_toNat_le.mpr (Nat.le_of_not_lt fun hl => hx (Or.inl hl)))),
+      hStep.2, (MathSpecs.mulDiv64Ceil_preservesMeta a b d s q s₁ run).1⟩
+  exact ⟨q, s₁, run, hd, hq, frame, hStep, next⟩
+
 /-! #### Input parsing (the exact parse result is kept) -/
 
 theorem step_parseIxOnly {input : Ptr} {f : _ → SolanaM β}
@@ -915,6 +932,73 @@ theorem step_zeroWords {base off n : UInt64} {f : Unit → SolanaM β}
   exact ⟨s₁, h1, SymFrame.of_zeroWords h1, stackStep_zero (PeelFrameAuto.zeroWords_stackSp h1),
     h2⟩
 
+/-- The exact writeback window enforced by the CPI runtime for this invocation. -/
+def cpiWriteback (s : SvmState) (ixPtr infosPtr infosLen seedsPtr seedsLen : UInt64) (p : Ptr) : Prop :=
+  let inv := decodeCpiInvocation s.mem ixPtr infosPtr infosLen seedsPtr seedsLen
+    s.callerProgramId s.txDataAllocated
+  cpiAddrWritable s.mem (s.cpiHandler s.mem inv).2 inv p = true
+
+/-- Keep the return code and runtime writeback frame. A nonzero code preserves the entire input state. -/
+theorem step_sysInvokeSignedC {ip ap al sp sl : UInt64} {f : UInt64 → SolanaM β}
+    (h : (sysInvokeSignedC ip ap al sp sl >>= f) s = .ok r s') :
+    ∃ rc s₁, sysInvokeSignedC ip ap al sp sl s = .ok rc s₁ ∧ (rc ≠ 0 → s₁ = s) ∧
+      (rc = 0 →
+        let inv := decodeCpiInvocation s.mem ip ap al sp sl s.callerProgramId s.txDataAllocated
+        ip ≠ 0 ∧ al ≤ 255 ∧ cpiPrivilegesValid s.mem inv = true) ∧
+      SymFrame (cpiWriteback s ip ap al sp sl) s s₁ ∧
+      MathSpecs.StackStep s s₁ 0 ∧ f rc s₁ = .ok r s' := by
+  obtain ⟨rc, s₁, run, next⟩ := (bind_ok_iff _ f r s s').mp h
+  obtain ⟨failState, mem⟩ := sysInvokeSignedC_preserves_non_writable ip ap al sp sl s s₁ rc run
+  have hSp := (sysInvokeSignedC_preserves_caller_meta ip ap al sp sl s s₁ rc run).1
+  refine ⟨rc, s₁, run, failState, ?_, SymFrame.of_sysInvokeSignedC run ?_, stackStep_zero hSp, next⟩
+  · intro hRc
+    obtain ⟨hPtr, hLen, hPrivileges, _⟩ := sysInvokeSignedC_ok0_elim ip ap al sp sl s s₁ (hRc ▸ run)
+    exact ⟨hPtr, hLen, hPrivileges⟩
+  · exact fun p hp => mem p (Bool.eq_false_iff.mpr fun hw => hp (Or.inr hw))
+
+/-- Keep the null-pointer return code or the validated pointer and the five clock readbacks. -/
+theorem step_sysGetClock {p : Ptr} {f : UInt64 → SolanaM β}
+    (h : (sysGetClock p >>= f) s = .ok r s') :
+    ∃ rc s₁, sysGetClock p s = .ok rc s₁ ∧
+      ((p = 0 ∧ rc = 1 ∧ s₁ = s) ∨
+        (p ≠ 0 ∧ p.toNat < ACC_MEM_LO.toNat ∧ p.toNat % 8 = 0 ∧ rc = 0 ∧
+          s₁.readU64 p = s.slot ∧ s₁.readU64 (p + 8) = s.epochStartTimestamp ∧
+          s₁.readU64 (p + 16) = s.epoch ∧ s₁.readU64 (p + 24) = s.leaderScheduleEpoch ∧
+          s₁.readU64 (p + 32) = s.unixTimestamp)) ∧
+      SymFrame (WSpan p 40) s s₁ ∧ MathSpecs.StackStep s s₁ 0 ∧ f rc s₁ = .ok r s' := by
+  obtain ⟨rc, s₁, run, next⟩ := (bind_ok_iff _ f r s s').mp h
+  have frame : SymFrame (WSpan p 40) s s₁ ∧ s₁.stackSp = s.stackSp := by
+    unfold sysGetClock at run
+    split at run
+    · cases run
+      exact ⟨SymFrame.refl _ _, rfl⟩
+    · split at run
+      · cases run
+      · cases run
+        refine ⟨⟨fun x hx => ?_, Nat.le_refl _, rfl⟩, rfl⟩
+        have outside (off : UInt64) (fit : off.toNat + 8 ≤ 40) : ¬ WSpan (p + off) 8 x :=
+          WSpan.not_of_shift fun hw => hx (Or.inr (hw.mono fit))
+        rw [mem_writeU64_of_not_wspan _ _ (outside 32 (by decide)),
+          mem_writeU64_of_not_wspan _ _ (outside 24 (by decide)),
+          mem_writeU64_of_not_wspan _ _ (outside 16 (by decide)),
+          mem_writeU64_of_not_wspan _ _ (outside 8 (by decide)),
+          mem_writeU64_of_not_wspan _ _ (fun hw => hx (Or.inr (hw.mono (by decide))))]
+  refine ⟨rc, s₁, run, ?_, frame.1, stackStep_zero frame.2, next⟩
+  by_cases hz : p = 0
+  · rw [(sysGetClock_spec p s).1 hz] at run
+    cases run
+    exact Or.inl ⟨hz, rfl, rfl⟩
+  · have good : ¬ (p.toNat ≥ ACC_MEM_LO.toNat ∨ p.toNat % 8 ≠ 0) := by
+      intro bad
+      rw [sysGetClock_abort p s bad] at run
+      cases run
+    have bound := Nat.lt_of_not_ge (fun h => good (Or.inl h))
+    have align := Classical.not_not.mp (fun h => good (Or.inr h))
+    obtain ⟨t, hRun, fields⟩ := (sysGetClock_spec p s).2 hz bound align
+    rw [hRun] at run
+    cases run
+    exact Or.inr ⟨hz, bound, align, rfl, fields⟩
+
 /-- `stackAlloc` names the fresh buffer `p` and the post-state; it needs room to not wrap. -/
 theorem step_stackAlloc {size : UInt64} {f : Ptr → SolanaM β}
     (hRoom : ((size + 7) &&& 0xFFFFFFFFFFFFFFF8).toNat ≤ s.stackSp.toNat)
@@ -1038,6 +1122,7 @@ private def ruleTable : List (Name × Name × Name) :=
    (``loadPubkeyAt, ``PeelFrameAuto.bind_loadPubkeyAt_ok, `hld),
    (``checkedAdd64, ``step_checkedAdd64, `hadd), (``checkedSub64, ``step_checkedSub64, `hsub),
    (``checkedMul64, ``step_checkedMul64, `hmul), (``Math.mulDiv64, ``step_mulDiv64, `hmulDiv),
+   (``Math.mulDiv64Ceil, ``step_mulDiv64Ceil, `hmulDiv),
    (``Input.parseIxOnly, ``step_parseIxOnly, `hparse),
    (``Input.parse0, ``step_parse0, `hparse), (``Input.parse1, ``step_parse1, `hparse),
    (``Input.parse2, ``step_parse2, `hparse), (``Input.parse3, ``step_parse3, `hparse),
@@ -1064,6 +1149,8 @@ private def ruleTable : List (Name × Name × Name) :=
    (``storePubkeyAt, ``step_storePubkeyAt, `hst), (``addU64At, ``step_addU64At, `hadd),
    (``addU64AtErr, ``step_addU64AtErr, `hadd), (``subU64At, ``step_subU64AtErr, `hsub),
    (``pubkeyCopy, ``step_pubkeyCopy, `hcopy), (``CPI.zeroWords, ``step_zeroWords, `hzero),
+   (``sysInvokeSignedC, ``step_sysInvokeSignedC, `hcpi),
+   (``sysGetClock, ``step_sysGetClock, `hclock), (``getClock, ``step_sysGetClock, `hclock),
    (``stackAlloc, ``step_stackAlloc, `halloc), (``log64, ``step_log64, `hlog),
    (``sysLog64, ``step_log64, `hlog)]
 
@@ -2862,6 +2949,19 @@ private theorem roomy_side (a b : UInt64) (s s' : SvmState) (hr : Room s)
   · exact hframe.slotEq
   all_goals (unfold Room at hr; (try unfold MathSpecs.StackStep at *); omega)
 
+private theorem clockAndCeilAndCpi (a b d ip : UInt64) (s s' : SvmState)
+    (room : 8 ≤ s.stackSp.toNat)
+    (run : (do
+      let rc ← sysGetClock 0
+      SolanaM.require (rc == 1) 1
+      let _ ← Math.mulDiv64Ceil a b d
+      let rc ← sysInvokeSignedC ip 0 0 0 0
+      SolanaM.require (rc == 0) 1) s = .ok () s') :
+    s'.slot = s.slot := by
+  svm_symexec run
+  · exact hframe.slotEq
+  all_goals first | assumption | omega
+
 /-! #### Public API manifest (fails to elaborate if a symbol is missing) -/
 
 open Lean in
@@ -2885,7 +2985,7 @@ run_cmd do
      ``step_pubkeyEq, ``step_pubkeyIsZero, ``step_requireKeyEq, ``step_requireKeyNe,
      ``step_checkSigner, ``step_checkWritable, ``step_checkOwned, ``step_checkExecutable,
      ``step_checkSystemProg, ``step_checkTokenProg, ``step_checkedAdd64, ``step_checkedSub64,
-     ``step_checkedMul64, ``step_mulDiv64, ``step_parseIxOnly,
+     ``step_checkedMul64, ``step_mulDiv64, ``step_mulDiv64Ceil, ``step_parseIxOnly,
      ``step_parseStrict1, ``step_parseStrict2, ``step_parseStrict3, ``step_parseStrict4,
      ``step_parseStrict5, ``step_parseStrict6, ``step_parseStrict7, ``step_parseStrict8,
      ``step_parse0, ``step_parse1, ``step_parse2, ``step_parse3, ``step_parse4, ``step_parse5,
@@ -2896,6 +2996,7 @@ run_cmd do
      ``step_rawStoreU8, ``step_rawStoreU16, ``step_rawStoreU32, ``step_rawStoreU64,
      ``step_storePubkeyAt, ``step_addU64At, ``step_addU64AtErr, ``step_subU64AtErr,
      ``step_pubkeyCopy, ``step_zeroWords, ``step_stackAlloc, ``step_log64,
+     ``cpiWriteback, ``step_sysInvokeSignedC, ``step_sysGetClock,
      ``step_sysLogComputeUnits, ``step_setField, ``step_bind, ``step_terminal, ``step_final]
   pure ()
 
