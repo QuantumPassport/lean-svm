@@ -251,7 +251,7 @@ Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.so
 
 ### 3.5 Module Map & Full API Reference
 
-See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–16 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`). Core modules:
+See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–17 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022). Core modules:
 - `LeanSVM.Verify.Memory` — `Pubkey`, SPL Token v1 constants/accessors, `inSpan`/`spansDisjoint`/`memEqRange`/`memEqOutside`, stack discipline.
 - `LeanSVM.Verify.Pure` — `PureM` combinators & instances for all read-only primitives & `Input.parse*`.
 - `LeanSVM.Verify.Specs` — `LawfulMonad SolanaM`, `WP`/`WPMonad`, `_ok_iff`/`_succeeds`, `@[spec]` triples.
@@ -259,6 +259,13 @@ See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the compl
 - `LeanSVM.Verify.Layout` — `ValidSerializedInput`, `slots_disjoint`, `data_disjoint`, `parse1..8_valid`, `requireNonDup_at`, `FieldSpan`/`StructLayout`.
 - `LeanSVM.Verify.Cpi` — `sysInvokeSignedC_preserves_caller_frame`, `sysInvokeSignedC_preserves_foreign_account_data`, `defaultCpiHandler_*_{ok,succeeds}` (incl. `splTransferChecked`, `splInitializeAccount3`, `systemTransfer`, `systemAllocate`, `systemAssign`), `not_global_pda_injective`, `PdaListDistinct`/`pdaListDistinct_sound`, `PdaTargetSeedUnique`/`pda3_target_seed_unique`, `IsOffCurvePda`/`offCurve_ne_onCurve`/`offCurve_not_in_signers`.
 - `LeanSVM.Verify.World` — `executeTxn`, `dispatchTag_preserves_of_handlers`, Account-Database `Chain`/`ChainAcct`/`TxAccMeta`/`serializeTx`/`serializeTx_valid_input`/`serializeTx_isSigner_iff`/`commitTx`/`executeChainTxn`/`ChainStep`/`ChainTrace`/`chainTrace_preserves`/`externalTx_pda_vault_non_debit`, `VaultLedgerTrace`/`vaultLedger_of_splTransferChecked_{credit,debit}`/`vault_delta_eq_signed_transfers`.
+
+### 3.6 Token-2022 and Transfer Hooks
+
+- `LeanSVM.Token2022.findExtensionOffset` walks the initialized TLV region and rejects a truncated entry even after a match. `requireSafeMintTlv` checks the canonical Token-2022 owner, extended mint type, and custody policy. Base-only mints need a separate path.
+- Import `LeanSVM.Verify.Token2022Specs` to `svm_peel` the three read-only guards. Use `requireSafeMintTlv_rejects` with an `ExtensionAt` witness and `requireTransferringFlag_spec` for the one-byte extension 15 flag. The module runs its own hygiene audit.
+- In a hook `Execute`, check `requireTransferringFlag` on the source before applying policy. Bind the mint and the program-owned configuration to the transfer. `Examples.TypedTransferHook` stores its configuration in the mint's validation PDA after the empty Execute meta list.
+- `splTransferCheckedWithExtra` forwards caller-resolved metas and CPI privileges in order. Use `writeTransferExtraAccount` for each slot. Apply `TypedCpi`’s `cpi_preserves_other_slots` to the invocation with a dirty set covering all writable forwarded metas. Use the real Token-2022 program in LiteSVM for nested hook execution.
 
 ---
 

@@ -11,4 +11,5 @@ import Examples.CertifiedCounter
 import Examples.PdaReturnData
 import Examples.Blake3Secp256k1
 import Examples.TypedVault
+import Examples.TypedTransferHook
 import Examples.TypedPerpPool

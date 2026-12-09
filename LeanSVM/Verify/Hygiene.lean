@@ -77,6 +77,14 @@ private partial def hasBindingConstraint (fv : FVarId) (e : Expr)
   | .app (.app (.const ``Or _) p) q =>
     if !(← hasBindingConstraint fv p fuel seen) then return false
     hasBindingConstraint fv q fuel seen
+  | .app (.app (.app (.app (.app (.const ``ite _) _) _) _) t) f =>
+    if !(← hasBindingConstraint fv t fuel seen) then return false
+    hasBindingConstraint fv f fuel seen
+  | .app (.app (.app (.app (.app (.const ``dite _) _) c) _) t) f =>
+    let okT ← withLocalDeclD `hc c fun h => hasBindingConstraint fv (t.beta #[h]) fuel seen
+    if !okT then return false
+    withLocalDeclD `hnc (mkApp (.const ``Not []) c) fun h =>
+      hasBindingConstraint fv (f.beta #[h]) fuel seen
   | .app (.app (.app (.const ``Eq _) _) lhs) rhs =>
     if isNegBool lhs && rhs.isConstOf ``Bool.true then return false
     if isNegBool rhs && lhs.isConstOf ``Bool.true then return false
@@ -133,6 +141,12 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
   | .app (.app (.const ``Or _) p) q
   | .app (.app (.const ``Iff _) p) q =>
     return (← scanExpr thmName p fuel seen) ++ (← scanExpr thmName q fuel seen)
+  | .app (.app (.app (.app (.app (.const ``ite _) _) _) _) t) f =>
+    return (← scanExpr thmName t fuel seen) ++ (← scanExpr thmName f fuel seen)
+  | .app (.app (.app (.app (.app (.const ``dite _) _) c) _) t) f =>
+    let wt ← withLocalDeclD `hc c fun h => scanExpr thmName (t.beta #[h]) fuel seen
+    let wf ← withLocalDeclD `hnc (mkApp (.const ``Not []) c) fun h => scanExpr thmName (f.beta #[h]) fuel seen
+    return wt ++ wf
   | .app (.const ``Not _) p => scanExpr thmName p fuel seen
   | .app (.app (.const ``Exists _) dom) pred =>
     let (n, bi) := match pred with

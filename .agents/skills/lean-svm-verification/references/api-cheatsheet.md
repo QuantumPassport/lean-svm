@@ -231,3 +231,16 @@ Standalone import (not in `import LeanSVM.Verify`); imports `TxCommitFrame` + `H
 | `storeU64_preserves_other_field`, `storeU8_preserves_other_field`, `storePubkey_preserves_other_field`, `addU64At_frame`, `subU64At_frame` | Single-field write preserves a disjoint fitting field (`AccMemUnchanged`). |
 | `svm_disj` | Tactic: `spansDisjoint`, `¬ inSpan`, `¬ dirtyData b dirty x`. Works cleanly with `Fin` slot indices + local `nonDup`/`≠` hyps; bare `Nat` slot literals may need an explicit `Fin` index. |
 | `svm_frame` | Tactic: `AccMemUnchanged`, `MemStackOr` union/trans/weaken, read equalities (`readU8/readU64/readPubkey`, `TypedStructCodec.read`, `svm_struct` reads). |
+
+## 17. `Token2022` and `Token2022Specs`
+
+| Symbol | Purpose |
+|---|---|
+| `findExtensionOffset`, `findExtensionOffset_ok_iff` | First matching TLV payload offset, or zero when absent. Success validates the complete initialized TLV region and preserves state. |
+| `requireSafeMintTlv`, `requireSafeMintTlv_rejects` | Extended mint type and canonical owner check. A reachable `ExtensionAt` with a rejected type prevents success. |
+| `requireTransferringFlag`, `requireTransferringFlag_spec` | Canonical token account owner, account type, and the one-byte `TransferHookAccount` payload equal to one. All three guards have `PureOp` instances. |
+| `EXECUTE_DISCRIMINATOR`, `INIT_EXTRA_ACCOUNT_METAS_DISCRIMINATOR`, `writeExtraAccountMeta` | Official little-endian discriminators and 35-byte packed meta writer. `INIT_EXTRA_META_LIST_DISCRIMINATOR` hashes the alternate spelling ending in `meta-list`. |
+| `systemAllocateWithSeeds`, `systemAssignWithSeeds` | Sign a System CPI with one PDA and 1–16 C `(pointer, length)` seed descriptors. |
+| `writeTransferExtraAccount`, `splTransferCheckedWithExtra` | Forward up to 32 resolved trailing metas with explicit CPI privileges. The authority can use a transaction signature or one PDA signer group. |
+
+`Examples.TypedTransferHook.SetConfigAccounts` takes the signer, the mint, the writable validation PDA, and the System Program. For initialization, fund the PDA to rent exemption and sign with the mint authority. The instruction data is `SET_CONFIG_DISCRIMINATOR`, maximum transfer as a little-endian `u64`, then a pause byte. The stored authority signs subsequent updates.

@@ -8,6 +8,7 @@ import LeanSVM.Runtime
 import LeanSVM.Input
 import LeanSVM.Math
 import LeanSVM.CPI
+import LeanSVM.Token2022
 import LeanSVM.Verify
 import LeanSVM.SBPF.ISA
 import LeanSVM.SBPF.Peephole
