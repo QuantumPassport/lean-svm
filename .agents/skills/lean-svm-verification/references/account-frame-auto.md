@@ -100,7 +100,7 @@ example (p : Ptr) (s s' : SvmState) (hv : SpanValid p 64)
 | `of_stackAlloc`, `of_mulDiv64`, `of_pureM`, `to_region` | stack and pure steps; a write into a region |
 
 `WallOf` has `iff_exists`, `of_mem`, `mono`, `sublist`, `perm`, `swap`, `append_iff`,
-`sub_nil`, `sub_cons`, `sub_cons_mem` and `sub_or`. `DisjointSpans` has `nil`, `cons`,
+`sub_cons`, `sub_cons_mem` and `sub_or`. `DisjointSpans` has `nil`, `cons`,
 `cons_iff`, `tail`, `head`, `sublist`, `perm`, `swap`, `append_iff`, `get`, `avoids` and
 `avoids_at`. `DisjointSpans.refine` splits the head region into pairwise-disjoint
 sub-regions that lie `Within` it, for example an account's header and one array slot.

@@ -1936,6 +1936,8 @@ private structure EscAbs where
   /-- Phase 1: an empty provenance still means "no information yet" (the lattice bottom), so the
       rules for provenance-less (unattributable) pointers are deferred until the masks converge. -/
   deferUnk   : Bool := true
+  /-- Aligned size of the helper's own frame: exactly the bytes `[r10 - frameSize, r10)`. -/
+  frameSize  : Int := 0
 
 namespace EscAbs
 
@@ -2053,7 +2055,12 @@ private def load (st : EscAbs) (b : Nat) (localOff? : Option Int) (paramOff? : O
     | _, _ => st.hop b
 
 /-- Store sources `m` through a pointer with provenance `b` (offsets as in `load`). Storing own
-    frame sources anywhere but provably frame-local memory is an escape. -/
+    frame sources anywhere but provably frame-local memory is an escape. A store is provably
+    frame-local ONLY at an exact offset inside `[-frameSize, 0)` (Grok R45 F1): every outlined
+    call frame sits at the caller's `r10 + 4096`, so `x - k` with a dynamic (or out-of-frame) `k`
+    may write the CALLER's frame, where an own frame pointer outlives this frame and any other
+    stored source is relayed through unattributable memory (`unknownSt`, the summary's
+    `toUnknown`) for the caller to re-check. -/
 private def store (st : EscAbs) (b : Nat) (localOff? : Option Int) (paramOff? : Option (Nat × Int))
     (n? : Option Nat) (m : Nat) (what : String) : EscAbs := Id.run do
   if m == 0 then return st
@@ -2063,17 +2070,27 @@ private def store (st : EscAbs) (b : Nat) (localOff? : Option Int) (paramOff? : 
   if !frameOnlyBase && st.hasFrame m then st := st.fail what
   let addAny (st : EscAbs) : EscAbs :=
     if st.localAny ||| m == st.localAny then st else { st with localAny := st.localAny ||| m, changed := true }
+  let src := natAndNot m st.frameBits
+  let relay (st : EscAbs) : EscAbs :=
+    if st.unknownSt ||| src == st.unknownSt then st
+    else { st with unknownSt := st.unknownSt ||| src, changed := true }
+  -- Exact in-frame target words (`none`: unknown offset/length, or not inside the frame).
+  let exactWords? : Option (List Int) := do
+    let off ← localOff?
+    let n ← n?
+    if -st.frameSize ≤ off && off + (n : Int) ≤ 0 then escWordRange off n else none
   if frameOnlyBase then
-    match localOff?, n?.bind fun n => localOff?.bind fun off => escWordRange off n with
-    | some _, some ws =>
+    match exactWords? with
+    | some ws =>
       for w in ws do
         let (ws', c) := orInto st.words w m
         st := { st with words := ws', changed := st.changed || c }
-    | _, _ => st := addAny st
+    | none =>
+      if st.hasFrame m then st := st.fail what
+      st := relay (addAny st)
     return st
-  -- Mixed / non-frame base: may also hit any frame word.
-  if st.hasFrame b then st := addAny st
-  let src := natAndNot m st.frameBits
+  -- Mixed / non-frame base: may also hit any frame word (or, at an unknown offset, a caller's).
+  if st.hasFrame b then st := relay (addAny st)
   -- Values stored into memory reached through value parameter `k` (at any depth) become
   -- visible to later loads through it.
   for k in [0:st.nVals] do
@@ -2108,7 +2125,8 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
     (shape : EscSummary) : Option String × EscSummary := Id.run do
   let (soff, poff, cst) := escOffsets f valRegs
   let nVals := valRegs.size
-  let mut st : EscAbs := { nVals, viaParam := Array.replicate nVals 0 }
+  let frameSize : Int := (((f.stackAllocBytes + 7) / 8) * 8 : Nat)
+  let mut st : EscAbs := { nVals, viaParam := Array.replicate nVals 0, frameSize }
   for k in [0:nVals] do
     let (st', b) := st.bitOf (.param k)
     st := st'.join valRegs[k]! b
@@ -2529,6 +2547,40 @@ private def codeMayTrapErr (env : Environment) (c : Code .pure) (budget : Nat :=
         work := codeConstRefs body work
   return false
 
+/-- Can a runtime value of LCNF type `ty` contain an `SvmStep` (e.g. the `.ok` payload of a
+    `SolanaM Box` / `SolanaM (SvmStep α)` wrapper, Grok R45 F2)? Erased types and the
+    scalar/pointer/state shapes never do; any other inductive is decided by its constructor field
+    types; type aliases are unfolded. Anything unrecognized (`lcAny`, functions, type variables,
+    an exhausted `fuel`) fails safe: `true`. -/
+private partial def typeMayHoldSvmStep (env : Environment) (ty : Expr) (fuel : Nat := 32)
+    (seen : Std.HashSet Name := {}) : Bool :=
+  let ty := ty.consumeMData
+  if fuel == 0 then true
+  else if (ty.find? fun e => e.isConstOf ``LeanSVM.SvmStep).isSome then true
+  else if isErasedType ty || ty.isSort then false
+  else match ty.getAppFn with
+    | .bvar _ => false -- a type parameter: its instantiation was already scanned above
+    | .const n us =>
+      if n == ``Nat || n == ``Int || n == ``Bool || n == ``UInt8 || n == ``UInt16 ||
+          n == ``UInt32 || n == ``UInt64 || n == ``USize || n == ``Fin || n == ``BitVec ||
+          n == ``Char || n == ``String || n == ``Float || seen.contains n then false
+      else match env.find? n with
+        | some (.inductInfo iv) =>
+          let seen := seen.insert n
+          iv.ctors.any fun c =>
+            match env.find? c with
+            | some (.ctorInfo cv) =>
+              let rec fields : Expr → Bool
+                | .forallE _ d b _ => typeMayHoldSvmStep env d (fuel - 1) seen || fields b
+                | _ => false
+              fields cv.type
+            | _ => true
+        | some (.defnInfo dv) =>
+          typeMayHoldSvmStep env ((dv.value.instantiateLevelParams dv.levelParams us).beta
+            ty.getAppArgs) (fuel - 1) seen
+        | _ => true
+    | _ => true
+
 /-- Mark `fid` as possibly carrying a hardware-syscall `.err` originating from `origin`. -/
 private def markTrapErrVar (fid : FVarId) (origin : Name) : LowerM Unit :=
   modify fun st =>
@@ -2536,10 +2588,14 @@ private def markTrapErrVar (fid : FVarId) (origin : Name) : LowerM Unit :=
 
 /-- Item-3 bookkeeping for `let decl := value` (lean-svm#48): mark `decl` when its value may
     carry a hardware-syscall `SvmStep.err` (a trap-capable intrinsic, a call into a declaration
-    that may invoke one, or a copy of a marked variable), and mark callee parameters receiving
-    marked arguments (so a helper that branches on its `SvmStep` argument is checked too). -/
+    that may invoke one, or ANY value built from a marked variable: a copy, a projection, a
+    constructor wrapping it, or the result of a helper/function receiving it, e.g. an identity
+    `SvmStep` wrapper (Grok R45 F2)), and mark callee parameters receiving marked arguments (so a
+    helper that branches on its `SvmStep` argument is checked too). -/
 private def noteTrapErrLet (decl : LetDecl .pure) : LowerM Unit := do
   let st ← get
+  let markedArg? (args : Array (Arg .pure)) : Option Name :=
+    args.findSome? fun a => match a with | .fvar f => st.trapErrVars.get? f | _ => none
   match decl.value with
   | .const n _ args _ =>
     let (baseName, _) := stripRedArg n
@@ -2558,9 +2614,11 @@ private def noteTrapErrLet (decl : LetDecl .pure) : LowerM Unit := do
         for i in [0:min args.size d.params.size] do
           if let .fvar a := args[i]! then
             if let some o := st.trapErrVars.get? a then markTrapErrVar d.params[i]!.fvarId o
+    if let some o := markedArg? args then markTrapErrVar decl.fvarId o
   | .fvar f args =>
-    if args.isEmpty then
-      if let some o := st.trapErrVars.get? f then markTrapErrVar decl.fvarId o
+    if let some o := st.trapErrVars.get? f <|> markedArg? args then markTrapErrVar decl.fvarId o
+  | .proj _ _ struct _ =>
+    if let some o := st.trapErrVars.get? struct then markTrapErrVar decl.fvarId o
   | _ => pure ()
 
 /-- `body` (the `SvmStep.err` alternative of a `cases` on `discr`, binding fields `params`) is
@@ -2633,42 +2691,118 @@ private def shouldAutoOutlineM (d : Decl .pure) : LowerM Bool := do
     modify fun st => { st with stackEscCache := st.stackEscCache.insert d.name false }
   return decision
 
-/-- `c` branches on `SvmStep` variable `fv` (directly) with a non-standard `.err` alternative. -/
-private partial def codeRecoversErrOf (env : Environment) (c : Code .pure) (fv : FVarId) : Bool :=
+/-- `cs` (a `cases` on an `SvmStep`) handles `.err` with anything but standard propagation. -/
+private def hasNonStdErrAlt (env : Environment) (cs : Cases .pure) : Bool :=
+  let errIdx := getCtorIdx env ``LeanSVM.SvmStep.err
+  let hasExplicitErr := cs.alts.any fun a =>
+    match a with
+    | .alt c _ _ _ => getCtorIdx env c == errIdx
+    | .ctorAlt info _ _ => info.cidx == errIdx
+    | .default _ => false
+  cs.alts.any fun a =>
+    match a with
+    | .alt c params body _ => getCtorIdx env c == errIdx && !isStdErrPropagation cs.discr params body false
+    | .ctorAlt info body _ => info.cidx == errIdx && !isStdErrPropagation cs.discr #[] body false
+    | .default body => !hasExplicitErr && !isStdErrPropagation cs.discr #[] body false
+
+/-- State of `trapTaintRecovers`: fvars that may carry the tainted `SvmStep`, join-point
+    parameters in scope, visited `(callee, tainted parameter indices)` pairs, callee budget. -/
+private structure TrapTaintSt where
+  taint    : Std.HashSet FVarId := {}
+  jpParams : Std.HashMap FVarId (Array FVarId) := {}
+  visited  : Std.HashSet (Name × List Nat) := {}
+  budget   : Nat := 2000
+
+/-- Static `trapErrVars` closure for a body lowered ELSEWHERE (e.g. an outlined helper compiled at
+    an earlier call site): does `c` branch with a non-standard `.err` alternative on an `SvmStep`
+    derived from a tainted fvar? Taint flows through copies, projections, constructor/function
+    applications, join-point arguments, fields of non-`SvmStep` `cases`, `.ok` payloads whose type
+    may hold an `SvmStep` (`typeMayHoldSvmStep`), and into the parameters of called declarations
+    (recursively; budget exhaustion fails closed). Join points are walked after their
+    continuation, so every `jmp` has been seen first (Grok R45 F2). -/
+private partial def trapTaintRecovers (env : Environment) (c : Code .pure) : StateM TrapTaintSt Bool := do
   match c with
-  | .let _ k => codeRecoversErrOf env k fv
-  | .jp d k | .fun d k _ => codeRecoversErrOf env d.value fv || codeRecoversErrOf env k fv
+  | .let d k =>
+    let st ← get
+    let isT (a : Arg .pure) : Bool := match a with | .fvar f => st.taint.contains f | _ => false
+    let tainted := match d.value with
+      | .const _ _ args _ => args.any isT
+      | .fvar f args => st.taint.contains f || args.any isT
+      | .proj _ _ struct _ => st.taint.contains struct
+      | _ => false
+    if tainted then
+      modify fun st => { st with taint := st.taint.insert d.fvarId }
+      if let .const n _ args _ := d.value then
+        if let some cd := lookupDecl? env n then
+          if let .code body := cd.value then
+            let idxs := (List.range (min args.size cd.params.size)).filter fun i => isT args[i]!
+            let st ← get
+            if !idxs.isEmpty && !st.visited.contains (n, idxs) then
+              if st.budget == 0 then return true
+              set { st with
+                visited := st.visited.insert (n, idxs), budget := st.budget - 1
+                taint := idxs.foldl (fun t i => t.insert (cd.params[i]! : Param .pure).fvarId) st.taint }
+              if ← trapTaintRecovers env body then return true
+    trapTaintRecovers env k
+  | .jp d k =>
+    modify fun st => { st with jpParams := st.jpParams.insert d.fvarId (d.params.map (·.fvarId)) }
+    if ← trapTaintRecovers env k then return true
+    trapTaintRecovers env d.value
+  | .fun d k =>
+    if ← trapTaintRecovers env k then return true
+    trapTaintRecovers env d.value
+  | .jmp f args =>
+    let st ← get
+    if let some ps := st.jpParams.get? f then
+      for i in [0:min ps.size args.size] do
+        if let .fvar a := args[i]! then
+          if st.taint.contains a then modify fun st => { st with taint := st.taint.insert ps[i]! }
+    return false
   | .cases cs =>
-    let errIdx := getCtorIdx env ``LeanSVM.SvmStep.err
-    let hasExplicitErr := cs.alts.any fun a =>
+    if (← get).taint.contains cs.discr then
+      if cs.typeName == ``LeanSVM.SvmStep then
+        if hasNonStdErrAlt env cs then return true
+        for a in cs.alts do
+          if let .alt c ps _ _ := a then
+            if getCtorIdx env c == getCtorIdx env ``LeanSVM.SvmStep.ok then
+              if let some p := ps[0]? then
+                if typeMayHoldSvmStep env p.type then
+                  modify fun st => { st with taint := st.taint.insert p.fvarId }
+      else
+        for a in cs.alts do
+          if let .alt _ ps _ _ := a then
+            modify fun st => { st with taint := ps.foldl (fun t p => t.insert p.fvarId) st.taint }
+    for a in cs.alts do
       match a with
-      | .alt c _ _ _ => getCtorIdx env c == errIdx
-      | .ctorAlt info _ _ => info.cidx == errIdx
-      | .default _ => false
-    let bad := cs.discr == fv && cs.typeName == ``LeanSVM.SvmStep && cs.alts.any fun a =>
-      match a with
-      | .alt c params body _ => getCtorIdx env c == errIdx && !isStdErrPropagation cs.discr params body false
-      | .ctorAlt info body _ => info.cidx == errIdx && !isStdErrPropagation cs.discr #[] body false
-      | .default body => !hasExplicitErr && !isStdErrPropagation cs.discr #[] body false
-    bad || cs.alts.any fun a =>
-      match a with
-      | .alt _ _ body _ | .default body | .ctorAlt _ body _ => codeRecoversErrOf env body fv
-  | _ => false
+      | .alt _ _ body _ | .default body | .ctorAlt _ body _ =>
+        if ← trapTaintRecovers env body then return true
+    return false
+  | _ => return false
 
 /-- Item 3 at call sites: a helper receiving a possibly-trapping `SvmStep` argument must not
-    recover from its `.err` (checked on the callee body, also when it was outlined earlier). -/
+    recover from its `.err`, directly or through anything derived from it (checked on the callee
+    body, also when it was outlined earlier). -/
 private def checkTrapErrArgs (decl : LetDecl .pure) : LowerM Unit := do
   let st ← get
   let .const n _ args _ := decl.value | return
   let some d := lookupDecl? st.env n | return
   let .code body := d.value | return
+  let mut seeds : Std.HashSet FVarId := {}
+  let mut idxs : List Nat := []
+  let mut origin? : Option Name := none
   for i in [0:min args.size d.params.size] do
     if let .fvar a := args[i]! then
-      if let some origin := st.trapErrVars.get? a then
-        if codeRecoversErrOf st.env body d.params[i]!.fvarId then
-          throw (s!"unsupported recovery from a hardware syscall error: `{n}` recovers from `.err` of " ++
-            s!"its `SvmStep` argument, which may be the result of `{origin}`; compiled sBPF ABORTS the " ++
-            "transaction on that syscall error instead of returning `.err`")
+      if let some o := st.trapErrVars.get? a then
+        seeds := seeds.insert d.params[i]!.fvarId
+        idxs := idxs ++ [i]
+        origin? := origin? <|> some o
+  let some origin := origin? | return
+  let init : TrapTaintSt := { taint := seeds, visited := ({} : Std.HashSet _).insert (n, idxs) }
+  let (bad, _) := (trapTaintRecovers st.env body).run init
+  if bad then
+    throw (s!"unsupported recovery from a hardware syscall error: `{n}` recovers from `.err` of " ++
+      s!"its `SvmStep` argument (or a value derived from it), which may be the result of `{origin}`; " ++
+      "compiled sBPF ABORTS the transaction on that syscall error instead of returning `.err`")
 
 /-- Lower LCNF `Code .pure` into `SbfIR` blocks.
     `onReturn` handles `.return fvar` (either exiting the entrypoint or jumping to an inlined caller's continuation). -/
@@ -3257,9 +3391,23 @@ partial def lowerCode
     | none => throw s!"undefined join point fvar: {fid.name}"
 
   | .cases cs =>
-    if cs.typeName == ``LeanSVM.SvmStep then
-      if let some origin := (← get).trapErrVars.get? cs.discr then
+    if let some origin := (← get).trapErrVars.get? cs.discr then
+      if cs.typeName == ``LeanSVM.SvmStep then
         checkTrapErrAlts env cs origin isDirectEntryRet
+        -- The `.ok` payload may itself hold the marked step (`SolanaM Box` / `SolanaM (SvmStep α)`
+        -- wrappers, Grok R45 F2). The state and the `.err` code never do, and marking them would
+        -- taint everything after a trapping syscall.
+        for a in cs.alts do
+          if let .alt c ps _ _ := a then
+            if getCtorIdx env c == getCtorIdx env ``LeanSVM.SvmStep.ok then
+              if let some p := ps[0]? then
+                if typeMayHoldSvmStep env p.type then markTrapErrVar p.fvarId origin
+      else
+        -- A wrapper (`Prod`, `Option`, a structure, ...) around a marked `SvmStep`: its fields may
+        -- carry it.
+        for a in cs.alts do
+          if let .alt _ ps _ _ := a then
+            for p in ps do markTrapErrVar p.fvarId origin
     let discrVal := envMap.getD cs.discr .erased
     -- Helper to lower a chosen `Alt .pure` binding its constructor fields strictly (never silently zeroing!)
     let lowerAlt (alt : Alt .pure) (fields : Array Val) : LowerM Unit := do

@@ -112,9 +112,6 @@ theorem append_iff : WallOf (rs₁ ++ rs₂) x ↔ WallOf rs₁ x ∨ WallOf rs�
   | nil => simp
   | cons q qs ih => simp [ih, or_assoc]
 
-/-- The empty wall is contained in every footprint. -/
-theorem sub_nil (V : Ptr → Prop) : ∀ y, WallOf [] y → V y := fun _ h => h.elim
-
 theorem sub_cons {V : Ptr → Prop} (hr : ∀ y, inSpan r.1 r.2 y → V y)
     (hrs : ∀ y, WallOf rs y → V y) : ∀ y, WallOf (r :: rs) y → V y :=
   fun y h => h.elim (hr y) (hrs y)
@@ -691,7 +688,10 @@ partial def subProof? (W V : Expr) : MetaM (Option Expr) := do
       return some (mkAppN (mkConst ``WallOf.sub_or) #[A, B, V, hA, hB])
   unless W.isAppOfArity ``WallOf 1 && V.isAppOfArity ``WallOf 1 do return none
   let rs ← whnf (W.getArg! 0)
-  if rs.isAppOfArity ``List.nil 1 then return some (mkApp (mkConst ``WallOf.sub_nil) V)
+  if rs.isAppOfArity ``List.nil 1 then
+    return some (← withLocalDeclD `x (mkConst ``Ptr) fun x =>
+      withLocalDeclD `hx (mkApp W x) fun hx => do
+        mkLambdaFVars #[x, hx] (← mkFalseElim (V.beta #[x]).headBeta hx))
   unless rs.isAppOfArity ``List.cons 3 do return none
   let (r, rest) := (rs.getArg! 1, rs.getArg! 2)
   let some hr ← memProof? r (V.getArg! 0) | return none

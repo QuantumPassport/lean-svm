@@ -15,18 +15,29 @@
      (C) writes through caller out-pointers from `SolanaM Unit` helpers (`probeUnitOutPtrLeak`),
      (D) mutually recursive `@[noinline]` helpers (`probeMutStackEscape`), and (E) laundering
      through neighbouring (contiguous) allocations (`probeAdjLeak`, `probeDynAdjLeak`,
-     `probeCpyAdjLeak`, `probeAutoAdjLeak`).
+     `probeCpyAdjLeak`, `probeAutoAdjLeak`), and (F, Grok R45 F1) a frame pointer stored at a
+     dynamic offset that reaches the CALLER's frame (`probeCrossFrame`), also relayed through a
+     nested helper's parameter (`probeCrossRelay`); exact or rejected when auto-outlined
+     (`probeAutoCrossFrame`).
   3. [LOW-MEDIUM] Silent deletion of `.err` recovery branches on trapping hardware syscalls
      (`probeSysShaCatch`, `probeSysGetClockCatch`, `probeSysMemcpyCatch`, `probeHelperCatch`,
-     `probeArgCatch`).
+     `probeArgCatch`), also behind an identity `SvmStep` wrapper (Grok R45 F2: `probeLaunder`,
+     `probeLaunderInline`, `probeLaunderBox`, `probeLaunderDeep`) or inside an `.ok` payload
+     (`probeOkPayloadBox`, `probeOkPayloadNested`).
+  4. [MEDIUM] Statement hygiene v4 sees `False`/`True` through plain definitions (Grok R45 F3:
+     `HygProbe.hiddenFalseAnte`, `HygProbe.hiddenProofEx`, `HygProbe.hiddenTrue`).
 
   Positive controls check that legitimate patterns still compile with exact semantics:
   tail-recursive loops calling non-recursive helpers, `@[noinline]` helpers building
   pointer-holding scratch structures in their own frame (CPI/`sol_sha256` descriptor style),
   scalar writes through caller out-pointers, and standard `do`-notation syscall error
-  propagation (including the `SolanaM.runEntry` entrypoint shape).
+  propagation (including the `SolanaM.runEntry` entrypoint shape), dynamic-index scalar
+  stores into a helper's own stack array, an identity `SvmStep` wrapper around a
+  propagated syscall result, and user-level `.err` recovery downstream of a trapping syscall's
+  scalar `.ok` result.
 -/
 import LeanSVM
+import LeanSVM.Verify.Hygiene
 
 open LeanSVM
 
@@ -247,6 +258,72 @@ def probeAutoAdjLeak (input : Ptr) : SolanaM Unit := do
   let v2 ← loadU64 p2 0
   if v1 == v2 then SolanaM.fail 99 else pure ()
 
+/-- (F1, Grok R45 F1) Frame pointer stored at `x - k` with `k = 4096` reloaded from memory (not
+    a foldable constant): an outlined call frame sits at the caller's `r10 + 4096`, so in sBPF
+    this hits the CALLER's first slot (`SolanaM`'s single descending cursor does not). -/
+@[noinline] def leakAcrossFrame (sink : Ptr) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 0 42
+  let tmp ← stackAlloc 8
+  storeU64 tmp 0 4096
+  storeU64 sink 0 1
+  let k ← loadU64 tmp 0
+  storeU64 (x - k) 0 x
+
+def probeCrossFrame (_input : Ptr) : SolanaM Unit := do
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  leakAcrossFrame sink
+  let p ← loadU64 slot 0
+  if p == 0 then pure () else SolanaM.fail 77
+
+/-- (F2) Relay: `relayOuter`'s frame pointer is written two frames down by `relayInner`. -/
+@[noinline] def relayInner (p sink : Ptr) : SolanaM Unit := do
+  let z ← stackAlloc 8
+  storeU64 z 0 5
+  let tmp ← stackAlloc 8
+  storeU64 tmp 0 8192
+  storeU64 sink 0 1
+  let k ← loadU64 tmp 0
+  storeU64 (z - k) 0 p
+
+@[noinline] def relayOuter (sink : Ptr) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 0 42
+  relayInner x sink
+  let v ← loadU64 x 0
+  storeU64 sink 0 v
+
+def probeCrossRelay (_input : Ptr) : SolanaM Unit := do
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  relayOuter sink
+  let p ← loadU64 slot 0
+  if p == 0 then pure () else SolanaM.fail 77
+
+/-- (F3) Same store in an auto-outline candidate (no `@[noinline]`): exact or rejected. -/
+def autoLeakAcrossFrame (sink : Ptr) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 0 42
+  let tmp ← stackAlloc 8
+  storeU64 tmp 0 4096
+  storeU64 sink 0 1
+  let k ← loadU64 tmp 0
+  storeU64 (x - k) 0 x
+  storeU64 sink 8 2
+  storeU64 sink 16 3
+
+def probeAutoCrossFrame (_input : Ptr) : SolanaM Unit := do
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 24
+  autoLeakAcrossFrame sink
+  autoLeakAcrossFrame sink
+  let p ← loadU64 slot 0
+  if p == 0 then pure () else SolanaM.fail 77
+
 /-! ### 3. `.err` recovery on trapping hardware syscalls -/
 
 def probeSysShaCatch (_input : Ptr) : SolanaM Unit := fun s =>
@@ -285,6 +362,69 @@ def probeArgCatch (_input : Ptr) : SolanaM Unit := fun s =>
   match recoverStep (.ok () s) with
   | .err c s1 => .err c s1
   | .ok _ s1 => recoverStep (sysMemcpy 8 9 8 s1)
+
+/-- (Grok R45 F2) Identity wrapper: its result carries the trapping `sysMemcpy` `.err`. -/
+@[noinline] def launderStep (r : SvmStep Unit) : SvmStep Unit := r
+
+def probeLaunder (_input : Ptr) : SolanaM Unit := fun s =>
+  match launderStep (sysMemcpy 8 9 8 s) with
+  | .ok _ s' => .err 7 s'
+  | .err _ s' => .ok () s'
+
+/-- Inlined identity wrapper. -/
+def launderInl (r : SvmStep Unit) : SvmStep Unit := r
+
+def probeLaunderInline (_input : Ptr) : SolanaM Unit := fun s =>
+  match launderInl (sysMemcpy 8 9 8 s) with
+  | .ok _ s' => .err 7 s'
+  | .err _ s' => .ok () s'
+
+/-- Wrapped in a structure by an outlined helper, then projected back out. -/
+structure StepBox where
+  step : SvmStep Unit
+  tag : UInt64
+
+@[noinline] def boxStep (r : SvmStep Unit) : StepBox := ⟨r, 1⟩
+
+def probeLaunderBox (_input : Ptr) : SolanaM Unit := fun s =>
+  match (boxStep (sysMemcpy 8 9 8 s)).step with
+  | .ok _ s' => .err 7 s'
+  | .err _ s' => .ok () s'
+
+/-- Outlined helper recovering from a value DERIVED from its argument (via `launderStep`), first
+    outlined through a harmless call. -/
+@[noinline] def recoverDeep (r : SvmStep Unit) : SvmStep Unit :=
+  let r2 := launderStep r
+  match r2 with
+  | .err _ s => .ok () s
+  | ok => ok
+
+def probeLaunderDeep (_input : Ptr) : SolanaM Unit := fun s =>
+  match recoverDeep (.ok () s) with
+  | .err c s1 => .err c s1
+  | .ok _ s1 => recoverDeep (sysMemcpy 8 9 8 s1)
+
+/-- The trapping step returned INSIDE an `.ok` payload (a structure), the outer `.err` propagated. -/
+@[noinline] def okBoxStep (r : SvmStep Unit) : SolanaM StepBox := fun s => .ok ⟨r, 1⟩ s
+
+def probeOkPayloadBox (_input : Ptr) : SolanaM Unit := fun s =>
+  match okBoxStep (sysMemcpy 8 9 8 s) s with
+  | .err e s1 => .err e s1
+  | .ok b _ =>
+    match b.step with
+    | .ok _ s' => .err 7 s'
+    | .err _ s' => .ok () s'
+
+/-- Same with a nested `SolanaM (SvmStep Unit)` payload. -/
+@[noinline] def okNestStep (r : SvmStep Unit) : SolanaM (SvmStep Unit) := fun s => .ok r s
+
+def probeOkPayloadNested (_input : Ptr) : SolanaM Unit := fun s =>
+  match okNestStep (sysMemcpy 8 9 8 s) s with
+  | .err e s1 => .err e s1
+  | .ok r _ =>
+    match r with
+    | .ok _ s' => .err 7 s'
+    | .err _ s' => .ok () s'
 
 /-! ### Positive controls -/
 
@@ -357,6 +497,75 @@ def ctrlInner (input : Ptr) : SolanaM Unit := do
 /-- `SolanaM.runEntry` entrypoint shape (`.err code st ↦ (code, st)` at the entry exit). -/
 def ctrlRunEntry (input : Ptr) (s : SvmState) : UInt64 × SvmState :=
   SolanaM.runEntry (ctrlInner input) s
+
+/-- `@[noinline]` helper storing SCALARS at a dynamic index into its own stack array: must stay
+    outlined and exact (only frame POINTERS at non-exact offsets are escapes). -/
+@[noinline] def dynIndexArray (n : UInt64) : SolanaM UInt64 := do
+  let buf ← stackAlloc 64
+  storeU64 buf 0 0
+  storeU64 buf 8 0
+  storeU64 (buf + (n &&& 1) * 8) 0 (n + 3)
+  let a ← loadU64 buf 0
+  let b ← loadU64 buf 8
+  pure (a + b)
+
+def ctrlDynIndexArray (input : Ptr) : SolanaM Unit := do
+  let n ← loadU64 input 0
+  let r1 ← dynIndexArray n
+  let r2 ← dynIndexArray (n + 1)
+  if r1 + r2 == 2 * n + 7 then pure () else SolanaM.fail 13
+
+/-- Identity `SvmStep` wrapper around a (non-overlapping) `sysMemcpy` with STANDARD propagation. -/
+def ctrlLaunderPropagate (_input : Ptr) : SolanaM Unit := fun s =>
+  match (stackAlloc 16 : SolanaM Ptr) s with
+  | .err e s0 => .err e s0
+  | .ok buf s0 =>
+    match launderStep (sysMemcpy buf (buf + 8) 8 s0) with
+    | .ok _ s' => .ok () s'
+    | .err e s' => .err e s'
+
+/-- User-level check whose `.err` the caller legitimately recovers from. -/
+def userCheck (v : UInt64) : SolanaM UInt64 := fun s => if v == 7 then .ok v s else .err 3 s
+
+/-- A trapping syscall's SCALAR `.ok` result must not taint later user-level `.err` recovery. -/
+def ctrlRecoverAfterSys (_input : Ptr) : SolanaM Unit := fun s =>
+  match (stackAlloc 40 : SolanaM Ptr) s with
+  | .err e s0 => .err e s0
+  | .ok buf s0 =>
+    match sysGetClock buf s0 with
+    | .err e s1 => .err e s1
+    | .ok rc s1 =>
+      match userCheck rc s1 with
+      | .ok _ s2 => .err 9 s2
+      | .err _ s2 => .ok () s2
+
+/-! ### 4. Statement hygiene: `False` / `True` behind plain definitions (Grok R45 F3)
+
+These theorems are deliberately vacuous; the check below requires `auditNamespace` to reject
+EACH of them (they live outside every audited production namespace). -/
+
+namespace HygProbe
+
+def Fal : Prop := False
+def Tru : Prop := True
+
+theorem hiddenFalseAnte : Fal → (1 : Nat) = 2 := fun h => False.elim h
+
+theorem hiddenProofEx : ∃ _h : Tru, (1 : Nat) = 1 := ⟨trivial, rfl⟩
+
+theorem hiddenTrue (n : Nat) (_h : n = 0) : Tru := trivial
+
+end HygProbe
+
+namespace HygCtrl
+
+/-- A negation phrased through a `def` (`… → Fal`) is NOT vacuous. -/
+theorem negViaDef : (1 : Nat) = 0 → HygProbe.Fal := fun h => absurd h (by decide)
+
+/-- A genuine open precondition. -/
+theorem realPin (n : Nat) (h : n = 0) : n + 1 = 1 := by omega
+
+end HygCtrl
 
 /-! ### Build-time checks -/
 
@@ -443,11 +652,25 @@ run_cmd do
   expectReject env ``probeSysMemcpyCatch "unsupported recovery from a hardware syscall error"
   expectReject env ``probeHelperCatch "unsupported recovery from a hardware syscall error"
   expectReject env ``probeArgCatch "unsupported recovery from a hardware syscall error"
+  -- Grok R45 F1: dynamic-offset cross-frame store of a frame pointer (direct and relayed).
+  expectReject env ``probeCrossFrame "stackAlloc-derived pointer"
+  expectReject env ``probeCrossRelay "stackAlloc-derived pointer"
+  expectExactOrReject env ``probeAutoCrossFrame probeAutoCrossFrame "stackAlloc-derived pointer"
+  -- Grok R45 F2: `.err` laundered through identity / wrapping helpers.
+  expectReject env ``probeLaunder "unsupported recovery from a hardware syscall error"
+  expectReject env ``probeLaunderInline "unsupported recovery from a hardware syscall error"
+  expectReject env ``probeLaunderBox "unsupported recovery from a hardware syscall error"
+  expectReject env ``probeLaunderDeep "unsupported recovery from a hardware syscall error"
+  expectReject env ``probeOkPayloadBox "unsupported recovery from a hardware syscall error"
+  expectReject env ``probeOkPayloadNested "unsupported recovery from a hardware syscall error"
   -- Positive controls.
   expectExact env ``ctrlLoopNonTailHelper ctrlLoopNonTailHelper
   expectExact env ``ctrlFrameLocalDescriptor ctrlFrameLocalDescriptor
   expectExact env ``ctrlScalarOutPtr ctrlScalarOutPtr
   expectExact env ``ctrlStdSysBind ctrlStdSysBind
+  expectExact env ``ctrlDynIndexArray ctrlDynIndexArray
+  expectExact env ``ctrlLaunderPropagate ctrlLaunderPropagate
+  expectExact env ``ctrlRecoverAfterSys ctrlRecoverAfterSys
   match compileEntrypointCertified env ``ctrlRunEntry with
   | .error e => throwError s!"lean-svm#48 REGRESSION: `ctrlRunEntry` must compile, got: {e}"
   | .ok res =>
@@ -461,6 +684,26 @@ run_cmd do
     unless res.helperCount ≥ 1 do
       throwError "lean-svm#48 REGRESSION: `frameLocalDescriptorHash` (@[noinline]) was not outlined"
   | .error e => throwError s!"lean-svm#48 REGRESSION: `ctrlFrameLocalDescriptor`: {e}"
+  match compileEntrypointCertified env ``ctrlDynIndexArray with
+  | .ok res =>
+    unless res.helperCount ≥ 1 do
+      throwError "Grok R45 F1 REGRESSION: `dynIndexArray` (@[noinline]) was not outlined"
+  | .error e => throwError s!"Grok R45 F1 REGRESSION: `ctrlDynIndexArray`: {e}"
+
+-- Grok R45 F3: the audit must reject EVERY `HygProbe` theorem (for the expected reason) and
+-- accept the `HygCtrl` theorems.
+run_cmd liftTermElabM do
+  let msg ← try
+      LeanSVM.Verify.Hygiene.auditNamespace "Examples.Issue48Regression.HygProbe."
+      pure none
+    catch e => pure (some (← e.toMessageData.toString))
+  let some msg := msg
+    | throwError "Grok R45 F3 REGRESSION: Hygiene accepted the `HygProbe` vacuous theorems"
+  for (thm, why) in [("hiddenFalseAnte", "`False` antecedent"), ("hiddenProofEx", "UNUSED existential"),
+      ("hiddenTrue", "conclusion is `True`")] do
+    unless (msg.splitOn "\n").any (fun l => mentions l s!"HygProbe.{thm}: " && mentions l why) do
+      throwError s!"Grok R45 F3 REGRESSION: Hygiene did not flag `HygProbe.{thm}` ({why}):\n{msg}"
+  LeanSVM.Verify.Hygiene.auditNamespace "Examples.Issue48Regression.HygCtrl."
 
 end Checks
 

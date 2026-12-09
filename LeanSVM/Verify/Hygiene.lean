@@ -6,7 +6,8 @@
        (walking `∧`/`∨`/`↔`/Prop-`=`/Prop-`HEq`/`ite`/`dite`/`¬`), any vacuous statement (a `False`
        or closed refutable antecedent, a `True` conclusion, or a conclusion repeating one of its
        own hypotheses, `P → P`), and any proof existential `∃ h : P, Q` whose closed domain and
-       body are both trivially true (v4), AND verifies strictly standard axioms
+       body are both trivially true (v4; `False`/`True` are also recognized behind transparent
+       definitions, e.g. `def Fal : Prop := False`), AND verifies strictly standard axioms
        `[propext, Classical.choice, Quot.sound]`.
     2. `checkRecordLinkage` / `auditRecordLinkage` / `auditRecordLinkageMulti`:
        inspects a witness-record structure `S` and one or more validator predicates/theorems,
@@ -74,6 +75,18 @@ private def autoCloses (goalTy : Expr) : MetaM Bool := do
       (fun _ => return false)
     if viaSimp then return true
     tryCatchRuntimeEx (omegaCloses goalTy) (fun _ => return false)
+
+/-- `e` is (syntactically, or after unfolding transparent definitions with a default-transparency
+    `whnf`) the constant `c`, so `def Fal : Prop := False` / `def Tru : Prop := True` are seen
+    through (Grok R45 F3). The `whnf` is heartbeat-bounded; a timeout/failure means "no". -/
+private def isPropConst (e : Expr) (c : Name) : MetaM Bool := do
+  if e.consumeMData.isConstOf c then return true
+  let hb ← IO.getNumHeartbeats
+  withTheReader Core.Context
+      (fun ctx => { ctx with initHeartbeats := hb, maxHeartbeats := 2000 * 1000 }) do
+    tryCatchRuntimeEx
+      (return (← withTransparency .default (whnf e)).consumeMData.isConstOf c)
+      (fun _ => return false)
 
 /-- `∀ fv, atom` is closed by `simp` or `omega`: the relation is tautological/degenerate in the
     witness (`x = x`, `0 * x = 0`, `x ≤ x`, `x % 2 < 2`, ...) and so never pins `fv` down. -/
@@ -190,7 +203,7 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
       let fv := fvar.fvarId!
       let mut warns : Array String := #[]
       if ← isProp dom then
-        if dom.isConstOf ``True then
+        if ← isPropConst dom ``True then
           warns := warns.push s!"{thmName}: UNUSED existential binder `{n}`"
         else if !dom.hasFVar && !dom.hasMVar && (← autoCloses dom) then
           if !containsFVar fv instBody then
@@ -217,7 +230,8 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
 /-- Statement-level vacuity (v4): walk the leading `∀`/`→` telescope of a theorem statement and
     flag (1) a `False` antecedent, (2) a closed antecedent refutable by `simp`/`omega` (unless the
     statement is a negation, i.e. concludes `False`), (3) a `True` conclusion, and (4) a
-    conclusion syntactically repeating one of its own Prop hypotheses (`P → P`). -/
+    conclusion syntactically repeating one of its own Prop hypotheses (`P → P`). `False`/`True`
+    are recognized through transparent definitions (`isPropConst`). -/
 private partial def vacuityIssues (thmName : Name) (e : Expr) : MetaM (Array String) := do
   let rec go (e : Expr) (hyps : Array Expr) : MetaM (Array String) := do
     match e with
@@ -228,14 +242,14 @@ private partial def vacuityIssues (thmName : Name) (e : Expr) : MetaM (Array Str
         go (body.instantiate1 x) (if isPropDom then hyps.push dom else hyps)
     | concl =>
       let mut warns : Array String := #[]
-      let concludesFalse := concl.consumeMData.isConstOf ``False
+      let concludesFalse ← isPropConst concl ``False
       for h in hyps do
-        if h.consumeMData.isConstOf ``False then
+        if ← isPropConst h ``False then
           warns := warns.push s!"{thmName}: VACUOUS statement (`False` antecedent)"
         else if !concludesFalse && !h.hasFVar && !h.hasMVar &&
             (← autoCloses (mkApp (.const ``Not []) h)) then
           warns := warns.push s!"{thmName}: VACUOUS statement (closed antecedent `{h}` is refutable)"
-      if concl.consumeMData.isConstOf ``True then
+      if ← isPropConst concl ``True then
         warns := warns.push s!"{thmName}: TRIVIAL statement (conclusion is `True`)"
       else if hyps.any (·.consumeMData == concl.consumeMData) then
         warns := warns.push s!"{thmName}: TAUTOLOGICAL statement (conclusion repeats a hypothesis, `P → P`)"
@@ -527,6 +541,10 @@ def auditWitnessStructures (nsPrefix : String) (structNames : List Name)
 section Tests
 open Lean Elab Command Term
 
+/-- Plain (semireducible, non-`simp`) definitions hiding `False` / `True` (Grok R45 F3). -/
+private def HygFal : Prop := False
+private def HygTru : Prop := True
+
 private def scanStx (stx : Syntax) : TermElabM (Array String) := do
   let e ← elabTerm stx (some (mkSort Level.zero))
   synthesizeSyntheticMVarsNoPostponing
@@ -570,10 +588,15 @@ private def expectAccepted (label : String) (stx : Syntax) : TermElabM Unit := d
   expectRejected "proof ∃ h : 0=0, h=h" (← `(∃ h : (0 : Nat) = 0, h = h))
   expectRejected "HEq x x" (← `(∃ x : Nat, HEq x x))
   expectRejected "∃ inside Prop HEq" (← `(HEq (∃ _x : Nat, True) True))
+  -- Grok R45 F3: `False` / `True` hidden behind a plain `def`
+  expectRejected "def False antecedent" (← `(HygFal → (1 : Nat) = 2))
+  expectRejected "def True proof domain" (← `(∃ _h : HygTru, (1 : Nat) = 1))
+  expectRejected "def True conclusion" (← `(∀ n : Nat, n = 0 → HygTru))
   -- ACCEPTS
   expectAccepted "open antecedent" (← `(∀ n : Nat, n = 0 → n + 1 = 1))
   expectAccepted "negation" (← `(¬ ((1 : Nat) = 0)))
   expectAccepted "negation as implication" (← `((1 : Nat) = 0 → False))
+  expectAccepted "negation through a def" (← `((1 : Nat) = 0 → HygFal))
   expectAccepted "conjunction intro" (← `(∀ P Q : Prop, P → Q → P ∧ Q))
   expectAccepted "HEq pin" (← `(∀ y : Nat, ∃ x : Nat, HEq x y))
   expectAccepted "proof ∃ with genuine body" (← `(∀ f : (0 : Nat) < 1 → Nat, ∃ h : (0 : Nat) < 1, f h = 5))
