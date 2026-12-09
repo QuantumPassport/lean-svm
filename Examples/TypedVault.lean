@@ -248,3 +248,33 @@ theorem entrypoint_withdraw_chain_sound {c : Chain} {metas : List TxAccMeta} {si
   have hK := u.tx.lift_read_keyPtr (u.allNonDup ⟨0, by decide⟩); dsimp only at hK
   have hAuthKey : (UserReceipt.readBytes u.receiptAcct.data).owner = u.userKey := by dsimp only [VaultAccs.Bundle.userPtr, VaultAccs.Bundle.userKey] at hOwn ⊢; rw [hPreR, hOwn]; exact hK
   exact ⟨u, v', r', hAuthKey ▸ u.user_signer, hCv, hCr, by rw [hRbV, hvNat, ← hPreV], by rw [hRbR, hrNat, ← hPreR]⟩
+
+/-! ### Typed getter peeling tests -/
+
+section GetterPeelTests
+
+open LeanSVM.Verify.SvmPeel
+
+private example (p : Ptr) :
+    PureOp (UserReceipt.get_magic p) ∧ PureOp (UserReceipt.get_balance p) ∧
+      PureOp (UserReceipt.get_owner p) :=
+  ⟨inferInstance, inferInstance, inferInstance⟩
+
+private example (p : Ptr) (s s' : SvmState) (next : Pubkey → SolanaM Unit)
+    (h : (UserReceipt.get_owner p >>= next) s = .ok () s') :
+    next (UserReceipt.read s p).owner s = .ok () s' := by
+  svm_peel h
+  simp_all only [UserReceipt.get_owner_ok_iff, and_true]
+
+private example (p : Ptr) (limit : UInt64) (s s' : SvmState) (next : Pubkey → SolanaM Unit)
+    (h : (do
+      let balance ← UserReceipt.get_balance p
+      SolanaM.require (balance ≤ limit) Err.invalidAccountData
+      let owner ← UserReceipt.get_owner p
+      next owner) s = .ok () s') :
+    (UserReceipt.read s p).balance ≤ limit ∧ next (UserReceipt.read s p).owner s = .ok () s' := by
+  svm_peel_all h
+  refine ⟨hg, ?_⟩
+  simp_all only [UserReceipt.get_owner_ok_iff, and_true]
+
+end GetterPeelTests

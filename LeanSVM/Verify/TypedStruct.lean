@@ -13,11 +13,13 @@
        `read_after_sub_<f>`, `read_after_copy_<f>`, `get_<f>_ok_iff`, `require_<f>_ok_iff`,
        `read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`,
        `readBytes_eq_read_pre`, `readBytes_commitTx`) built on `StructFrame` & `TxUnpack`.
+    5. Registers a `SvmPeel.PureOp` instance for every typed getter.
 
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only).
   ZERO `sorry`, ZERO `axiom`, ZERO `bv_decide`, ZERO `native_decide`, ZERO heartbeat bumps.
 -/
 import Lean
+import LeanSVM.Verify.Pure
 import LeanSVM.Verify.TxUnpack
 import LeanSVM.Verify.TypedArray
 
@@ -425,12 +427,15 @@ private def parseFieldKind (stx : Syntax) : CommandElabM SvmFieldKind :=
   for f in fields do
     let ops := f.kind.ops; let fOffId := mkF "" f.name "Off"
     let getId := mkF "get_" f.name; let setId := mkF "set_" f.name
+    let getOkId := mkF "get_" f.name "_ok_iff"
     let ty := ops.ty; let wLit : Term := Syntax.mkNumLit (toString ops.width)
     elabCommand (← `(command| @[inline] def $getId (base : LeanSVM.Ptr) : LeanSVM.SolanaM $ty := $ops.get base $fOffId))
     elabCommand (← `(command| @[inline] def $setId (base : LeanSVM.Ptr) (v : $ty) : LeanSVM.SolanaM Unit := $ops.set base $fOffId v))
-    elabCommand (← `(command| theorem $(mkF "get_" f.name "_ok_iff")
+    elabCommand (← `(command| theorem $getOkId
         (base : LeanSVM.Ptr) (v : $ty) (s s' : LeanSVM.SvmState) :
         $getId base s = .ok v s' ↔ v = ($readId s base).$(f.stxId) ∧ s' = s := $ops.getOk base $fOffId v s s'))
+    elabCommand (← `(command| instance (base : LeanSVM.Ptr) : LeanSVM.Verify.SvmPeel.PureOp ($getId base) :=
+      ⟨fun s v s' h => (($getOkId base v s s').mp h).2⟩))
     let rwTerms ← fields.toArray.mapM fun g =>
       if g.name == f.name then `(Lean.Parser.Tactic.rwRule| $hEqId:term)
       else `(Lean.Parser.Tactic.rwRule| $(g.kind.ops.afterW) (off := $(mkF "" g.name "Off")) $hWId $hvId (by decide) (by decide) (by decide))

@@ -18,16 +18,13 @@ import Lean
 import LeanSVM.Verify.DoStep
 import LeanSVM.Verify.Specs
 import LeanSVM.Verify.Memory
+import LeanSVM.Verify.Pure
 
 namespace LeanSVM.Verify.SvmPeel
 
 open LeanSVM LeanSVM.Verify
 
 /-! ### 1. Instance-resolved purity (`PureOp`) -/
-
-/-- Typeclass wrapper around `PureM`, so purity of compound programs is found by instance search. -/
-class PureOp {α : Type} (m : SolanaM α) : Prop where
-  pureM : PureM m
 
 namespace PureOp
 
@@ -325,14 +322,15 @@ elab "svm_check_peelable " h:ident : tactic => withMainContext do
 /-- One linear peel step (never branches). Guard facts are introduced as `hg`. -/
 syntax (name := svmPeelStep) "svm_peel_step " ident : tactic
 
-set_option hygiene false in
 macro_rules
-  | `(tactic| svm_peel_step $h:ident) => `(tactic| svm_check_peelable $h; first
-    | (replace $h:ident := bind_checkedAdd64_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_clean $h)
-    | (replace $h:ident := bind_checkedSub64_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_clean $h)
-    | (replace $h:ident := bind_require_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_norm_guard hg; svm_clean $h)
-    | (replace $h:ident := ite_jp_require_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_norm_guard hg; svm_clean $h)
-    | (replace $h:ident := bind_ite_require_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_clean $h)
+  | `(tactic| svm_peel_step $h:ident) => do
+    let hg := Lean.mkIdentFrom h `hg
+    `(tactic| svm_check_peelable $h; first
+    | (replace $h:ident := bind_checkedAdd64_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_clean $h)
+    | (replace $h:ident := bind_checkedSub64_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_clean $h)
+    | (replace $h:ident := bind_require_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_norm_guard $hg; svm_clean $h)
+    | (replace $h:ident := ite_jp_require_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_norm_guard $hg; svm_clean $h)
+    | (replace $h:ident := bind_ite_require_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_clean $h)
     | (replace $h:ident := bind_rawLoadU8_ok $h; svm_clean $h)
     | (replace $h:ident := bind_rawLoadU16_ok $h; svm_clean $h)
     | (replace $h:ident := bind_rawLoadU32_ok $h; svm_clean $h)
@@ -353,20 +351,21 @@ macro_rules
     | (replace $h:ident := bind_isSigner_ok $h; svm_clean $h)
     | (replace $h:ident := bind_isWritable_ok $h; svm_clean $h)
     | (replace $h:ident := bind_pubkeyEq_ok $h; svm_clean $h)
-    | (replace $h:ident := ite_jp_pureM_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_clean $h)
-    | (replace $h:ident := bind_ite_pureM_ok $h; obtain ⟨hg, $h:ident⟩ := $h; svm_clean $h)
+    | (replace $h:ident := ite_jp_pureM_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_clean $h)
+    | (replace $h:ident := bind_ite_pureM_ok $h; obtain ⟨$hg:ident, $h:ident⟩ := $h; svm_clean $h)
     | (replace $h:ident := bind_pureM_ok $h; obtain ⟨_, _, $h:ident⟩ := $h; svm_clean $h))
 
 /-- Peel one leading `SolanaM` step of `h : (do ...) s = .ok r s'`. A general one-armed
 `if c then m` (non-pure `m`) splits into two goals. -/
 syntax (name := svmPeel) "svm_peel " ident : tactic
 
-set_option hygiene false in
 macro_rules
-  | `(tactic| svm_peel $h:ident) => `(tactic| svm_check_peelable $h; first
+  | `(tactic| svm_peel $h:ident) => do
+    let hc := Lean.mkIdentFrom h `hc
+    `(tactic| svm_check_peelable $h; first
     | svm_peel_step $h
-    | (replace $h:ident := ite_jp_unit_ok $h; obtain ⟨hc, _, _, $h:ident⟩ | ⟨hc, $h:ident⟩ := $h)
-    | (replace $h:ident := bind_ite_unit_ok $h; obtain ⟨hc, _, _, $h:ident⟩ | ⟨hc, $h:ident⟩ := $h))
+    | (replace $h:ident := ite_jp_unit_ok $h; obtain ⟨$hc:ident, _, _, $h:ident⟩ | ⟨$hc:ident, $h:ident⟩ := $h)
+    | (replace $h:ident := bind_ite_unit_ok $h; obtain ⟨$hc:ident, _, _, $h:ident⟩ | ⟨$hc:ident, $h:ident⟩ := $h))
 
 /-- Peel every linear leading step of `h`; stops at a branch, CPI or custom helper. -/
 macro "svm_peel_all " h:ident : tactic => `(tactic| repeat svm_peel_step $h)

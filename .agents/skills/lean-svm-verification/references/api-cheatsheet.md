@@ -112,7 +112,8 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 | `Name`, `Name.size`, `Name.fOff`, `Name.fieldSpans`, `Name.fieldSpans_disjoint`, `Name.fieldSpans_fit` | Pure record, byte size, per-field offset `abbrev`s, `FieldSpan` list + static disjointness/fit proofs (replaces hand-written `*_offsets_rfl`). |
 | `Name.read s base`, `Name.readBytes ba`, `Name.toTypedArraySlot`, `Name.write`, `Name.write_writesWithin` | Pure-record readers (state / `ByteArray`), array-slot codec, whole-struct writer. |
 | `Name.get_f`, `set_f`, `add_f`/`sub_f` (u64), `ptr_f`/`copy_f`/`eq_f`/`require_f`/`require_ne_f` (pubkey) | Zero-overhead `@[inline]` `SolanaM` accessors. |
-| `Name.get_f_ok_iff`, `read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `require_ne_f_ok_iff` | Pure-record refinement (`read s' p = { read s p with f := … }`). Need `hv : SpanValid base Name.size`. |
+| `Name.get_f_ok_iff` and `SvmPeel.PureOp (Name.get_f base)` | A successful getter returns `(Name.read s base).f` and preserves `s`. The generated instance lets `svm_peel` and `svm_peel_all` peel any getter, including `pubkey`. |
+| `Name.read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `require_ne_f_ok_iff` | Pure-record refinement. Write lemmas take `hv : SpanValid base Name.size`. |
 | `Name.read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx` | Framing across `AccMemUnchanged` / `MemStackOr` / disjoint struct writes and `serializeTx`/`commitTx` byte readback. |
 | `loadPubkeyAt`, `storePubkeyAt`, `{storeU8,…,storePubkeyAt}_at_spec`, `*_writesWithin`, `readU*_after_write`, `readU*_eq_of_accUnch`, `SpanValid` | Generic building blocks the macro uses. |
 
@@ -168,18 +169,28 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 | `handler_lift_cpiFree`, `handler_lift_cpiFree_withCpi` | CPI-free handler memory spec ⟹ `DataFrame`. |
 | `TransferSlots`, `TransferFrame`, `splTransfer_of_memStackOr`, `splTransferSigned_of_memStackOr`, `handler_lift_splTransfer` | Handler with one SPL `TransferChecked` ⟹ exact source/destination amounts + `authority ∈ signers`. |
 | `AgaveConstructiveStep.{ofBounds,ofChainDataBounded,target_of_ok,target_of_ok_with_frame}` | Build bundles from chain bounds; successful entrypoint ⟹ `ProgramAgaveStep` + frame. |
-| `SvmPeel.PureOp` (+ `instBind/instIte/instDite/inst<Prim>`) | Instance-resolved purity of `do`-prefixes. |
+| `SvmPeel.PureOp` (+ `instBind/instIte/instDite/inst<Prim>`) | Instance-resolved purity of `do`-prefixes. `svm_struct` provides an instance for each generated `get_f`. |
 | `SvmPeel.bind_pureM_ok`, `bind_require_ok`, `bind_{load,rawLoad,store,rawStore}U{8,16,32,64}_ok`, `bind_{dataLen,isSigner,isWritable,pubkeyEq}_ok`, `bind_checked{Add,Sub}64_ok`, `bind_ite_{require,pureM,unit}_ok`, `ite_jp_{require,pureM,unit}_ok` | One-step peel lemmas; `ite_jp_*` = do-notation join-point `if`. |
-| `svm_peel_step h`, `svm_peel h`, `svm_peel_all h` | Tactics (see gotcha below). |
+| `svm_peel_step h`, `svm_peel h`, `svm_peel_all h` | Peel one linear step, one step with branching, or all linear steps, respectively. |
 
-**Gotcha — `bind_*` shadowing:** `LoopFrame` (in `LeanSVM.Verify`) defines `bind_{checkedAdd64,checkedSub64,loadU8,loadU16,loadU32,loadU64,pureM,rawLoadU16,rawLoadU32,rawLoadU64,require}_ok` too. Use
+Use the generated `Name.get_f_ok_iff` to recover the record field from the successful getter equation left by the generic `PureOp` step.
 
 ```lean
-open LeanSVM.Verify hiding bind_checkedAdd64_ok bind_checkedSub64_ok bind_loadU16_ok bind_loadU32_ok bind_loadU64_ok bind_loadU8_ok bind_pureM_ok bind_rawLoadU16_ok bind_rawLoadU32_ok bind_rawLoadU64_ok bind_require_ok
-open LeanSVM.Verify.SvmPeel
+import LeanSVM.Verify
+
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.SvmPeel
+
+svm_struct Vault where
+  | owner : pubkey
+
+example (p : Ptr) (s s' : SvmState) (next : Pubkey → SolanaM Unit)
+    (h : (Vault.get_owner p >>= next) s = .ok () s') :
+    next (Vault.read s p).owner s = .ok () s' := by
+  svm_peel h
+  simp_all only [Vault.get_owner_ok_iff, and_true]
 ```
 
-(space-separated; verified: without `hiding`, `svm_peel_all` hits the default 200k-heartbeat timeout). On very long handlers use head-dispatched peeling (chunk into helper `do`-blocks / rewrite with the specific `bind_*_ok`) to stay under default heartbeats. `LoopFrame`'s older `svm_peel`/`svm_peels` remain available for loop bodies.
+On very long handlers, peel helper `do`-blocks individually or rewrite with the specific `bind_*_ok` lemma to stay under default heartbeats. `LoopFrame`'s `svm_peels` remains available for loop bodies.
 
 ## 14. `MathAuto` (`import LeanSVM.Verify.MathAuto`)
 
@@ -202,7 +213,7 @@ open LeanSVM.Verify.SvmPeel
 | `Hygiene.checkRecordLinkage`, `auditRecordLinkage`, `auditRecordLinkageMulti` | Every non-exempt witness-record field is projected by the validator(s). |
 | `Hygiene.auditWitnessStructures nsPrefix structNames` | Existentially-quantified witness records must constrain every field. |
 
-Rules: **never** `decide +kernel` / `native_decide` on `SolanaM`/dispatch execution (universal symbolic proofs only); no heartbeat/recursion bumps; `lake build -DwarningAsError=true`.
+Use universal symbolic proofs for `SolanaM` and dispatch execution. Reserve `decide` for small closed facts and keep default heartbeat and recursion limits. Run `lake build --wfail`.
 
 ## 16. `FrameAuto` (`import LeanSVM.Verify.FrameAuto`)
 

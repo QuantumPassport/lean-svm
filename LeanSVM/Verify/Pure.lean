@@ -21,6 +21,10 @@ open LeanSVM
 def PureM {α : Type} (m : SolanaM α) : Prop :=
   ∀ (s : SvmState) (a : α) (s' : SvmState), m s = .ok a s' → s' = s
 
+/-- Typeclass wrapper around `PureM`, so purity of compound programs is found by instance search. -/
+class SvmPeel.PureOp {α : Type} (m : SolanaM α) : Prop where
+  pureM : PureM m
+
 namespace PureM
 
 theorem eq_state {α : Type} {m : SolanaM α} (hp : PureM m) {s s' : SvmState} {a : α}

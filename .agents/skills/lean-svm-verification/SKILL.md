@@ -39,7 +39,7 @@ Apply these rules at **every** verification step:
 9. **Hardened hygiene gate (`LeanSVM.Verify.Hygiene`):**
    - Run `Hygiene.auditNamespace "MyProtocol."` in CI: it fails on any **unconstrained / unused existential** (`∃ x, …` where `x` is never bound by an equation/relation) and on any axiom outside `[propext, Classical.choice, Quot.sound]`.
    - **NEVER use `decide +kernel` (or `native_decide`) on `SolanaM` / `dispatch` execution.** Concrete-execution `decide` is not a proof about the handler; prove universal symbolic statements (`mvcgen`, `svm_peel_all`, `handler_lift_*`) over arbitrary states/inputs. (`decide` stays fine for tiny closed facts: `FieldSpan` disjointness, constants.)
-   - Zero warnings: build with `lake build -DwarningAsError=true`.
+   - Zero warnings with `lake build --wfail` or `lake env lean -DwarningAsError=true <file>` for a single file.
 
 ### Proof-Driven Development (PDD) for ALL Smart Contract Bug Fixes
 
@@ -148,7 +148,9 @@ svm_struct Vault where
   | owner  : pubkey @ 16
 ```
 
-Generates (for each field `f`): `Vault.size`, `Vault.fOff` (e.g. `Vault.amountOff`), `Vault.fieldSpans`, `Vault.fieldSpans_disjoint`, `Vault.fieldSpans_fit`, pure record `Vault`, `Vault.read s base`, `Vault.readBytes ba`, `Vault.toTypedArraySlot`, `Vault.write`/`write_writesWithin`; `SolanaM` accessors `get_f`/`set_f` (+ `add_f`/`sub_f` for `u64`; `ptr_f`/`copy_f`/`eq_f`/`require_f`/`require_ne_f` for `pubkey`); theorems `get_f_ok_iff`, `read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx`. Theorems take `hv : SpanValid base Vault.size` (get it from a `TxSlotBundle`/`ValidSerializedInput`). *(There is no `*_offsets_rfl` theorem: offsets are `abbrev`s, so `rfl`/`decide` unfold them.)*
+Generates (for each field `f`): `Vault.size`, `Vault.fOff` (e.g. `Vault.amountOff`), `Vault.fieldSpans`, `Vault.fieldSpans_disjoint`, `Vault.fieldSpans_fit`, pure record `Vault`, `Vault.read s base`, `Vault.readBytes ba`, `Vault.toTypedArraySlot`, `Vault.write`/`write_writesWithin`; `SolanaM` accessors `get_f`/`set_f` (+ `add_f`/`sub_f` for `u64`; `ptr_f`/`copy_f`/`eq_f`/`require_f`/`require_ne_f` for `pubkey`); theorems `get_f_ok_iff`, `read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx`. Frame lemmas take `hv : SpanValid base Vault.size` (get it from a `TxSlotBundle`/`ValidSerializedInput`). *(There is no `*_offsets_rfl` theorem: offsets are `abbrev`s, so `rfl`/`decide` unfold them.)*
+
+Each generated getter, including `pubkey` getters, has a `LeanSVM.Verify.SvmPeel.PureOp (Vault.get_f base)` instance derived from its `get_f_ok_iff` theorem. Both `svm_peel` and `svm_peel_all` can peel these getters as written.
 
 ```lean
 theorem deposit_spec (p d r : UInt64) (s s' : SvmState) (hv : SpanValid p Vault.size)
@@ -198,11 +200,7 @@ example : TypedStructCodec Vault := svm_codec Vault
 
 ```lean
 import LeanSVM.Verify
-open LeanSVM
--- GOTCHA: LoopFrame already exports bind_* lemmas with the same names; opening both makes
--- `svm_peel*` ambiguous and elaboration times out (200k heartbeats). Hide the clashing names:
-open LeanSVM.Verify hiding bind_checkedAdd64_ok bind_checkedSub64_ok bind_loadU16_ok bind_loadU32_ok bind_loadU64_ok bind_loadU8_ok bind_pureM_ok bind_rawLoadU16_ok bind_rawLoadU32_ok bind_rawLoadU64_ok bind_require_ok
-open LeanSVM.Verify.SvmPeel
+open LeanSVM LeanSVM.Verify LeanSVM.Verify.SvmPeel
 
 example (acc : AccountView) (s s' : SvmState) (h : myHandler acc s = .ok () s') : … := by
   unfold myHandler at h
@@ -211,8 +209,9 @@ example (acc : AccountView) (s s' : SvmState) (h : myHandler acc s = .ok () s') 
 ```
 
 - `PureOp m` (typeclass): purity of any `do`-prefix (`pure`, `bind`, `require`, `ite`, `dite`, all `load*`/`rawLoad*`, `AccountView.*`, `checked*64`, `requireSigner/Writable/NonDup`, `pubkeyEq`) is **synthesized by instance search** — no manual `PureM.bind …` terms.
+- The generic pure step leaves a successful getter equation in the context. Use `Vault.get_owner_ok_iff` to rewrite its result to `(Vault.read s base).owner`.
 - Peel lemmas: `bind_pureM_ok`, `bind_require_ok`, `bind_{load,rawLoad,store,rawStore}U{8,16,32,64}_ok`, `bind_checked{Add,Sub}64_ok`, `bind_ite_{require,pureM,unit}_ok`; **join-point** (`do`-notation `if c then a; rest else rest`) forms `ite_jp_require_ok`, `ite_jp_pureM_ok`, `ite_jp_unit_ok`.
-- `svm_peel_step h` (one linear step, never branches), `svm_peel h` (one step, splits general `if`), `svm_peel_all h` (all linear steps; stops at a branch, CPI, or custom helper — `unfold` the helper or prove its `_ok_iff` first).
+- `svm_peel_step h` (one linear step, never branches), `svm_peel h` (one step, splits general `if`), `svm_peel_all h` (all linear steps; stops at a branch or an operation without a peel rule or `PureOp` instance).
 - **Long handlers:** `svm_peel_all` tries ~30 alternatives per step. On very long handlers (50+ steps) do **head-dispatched peeling** instead — peel in chunks (`svm_peel_all` on a sub-`do` helper you factor out and `unfold` separately), or rewrite explicitly with the specific `bind_*_ok` lemma for the head step — so each `theorem` stays under the **default** 200k heartbeats. Never raise `maxHeartbeats`.
 
 **C. UInt64 / DeFi arithmetic (`LeanSVM.Verify.MathAuto`; explicit `import LeanSVM.Verify.MathAuto`).**
@@ -269,7 +268,7 @@ Run all four checks before merging any proof PR (plus `Hygiene.auditNamespace "M
 
 ```bash
 # 1. Clean build (must have 0 errors, 0 warnings, 0 sorry)
-lake build -DwarningAsError=true
+lake build --wfail
 
 # 2. Axiom census (must report 0 violations outside [propext, Classical.choice, Quot.sound])
 lake env lean --stdin <<'EOF'
