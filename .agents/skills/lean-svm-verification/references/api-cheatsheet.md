@@ -329,3 +329,15 @@ example (acc : AccountView) (s s' : SvmState)
   svm_peel_fast h
   exact hg
 ```
+
+## 23. `StructFrameAuto` (`import LeanSVM.Verify.StructFrameAuto`)
+
+Standalone import (not in `import LeanSVM.Verify`); imports `TypedStruct`, `HandlerAuto`, `WireAuto`, `MathAuto`, `Hygiene`. Namespace `LeanSVM.Verify.StructFrameAuto`.
+
+| Symbol | Purpose |
+|---|---|
+| `svm_layout_ctx Ctx (a : StructA) … (k : Ptr, size := n)` | Command macro for 2–6 spans generating `Ctx`, `valid_*`, `above_*`, `inAccMem_*`, bidirectional `disj_*_*`, `disj_inSpan_*_*`, and `preserves_*_of_write_*` / `_belowSp` (`AccMemUnchanged`). |
+| `svm_raw_read` | `Lean.Meta` tactic closing `readU{8,16,32,64}` / `readPubkey` equalities across raw writes, `store*`, `set_<f>`, `MemStackOr`, `MemBelowSpOr`, `MemBelowBoundOr`, `StepFrame`, `memEqOutside`, and `AccMemUnchanged`. |
+| `svm_field_eq` | Extends `svm_raw_read` to full `svm_struct` `S.read s' p = { S.read s p with f := v }` and field projection equalities using `svm_layout_ctx` disjointness. |
+| `PureMathAuto.{mul_div_add_mul_div_le,sub_floor_mul_ge,ceil_mul_div_ge,sum_conserved_of_transfer,bps_scale_le,bps_complement_sum,sat_sub_add_cancel_of_le,u64_add_sub_cancel,div_le_of_mul_le,le_div_of_mul_le}` | Kernel-proved DeFi floor/ceil/bps/transfer-conservation lemmas. |
+| `svm_nat_div`, `u64_div_bounds` | Tactics discharging `Nat`/`UInt64` floor/ceil division & monotonicity bounds via `omega` + proved multiplication rules. |
