@@ -274,6 +274,12 @@ example {c metas signers ix progId n} {b : TxSlotBundle c metas signers ix progI
 - `svm_raw_read` & `svm_field_eq` (`Lean.Meta` tactics): walk backward through raw `writeU*`/`storeU*`/`storePubkeyAt`, `svm_struct` `set_<f>`, `MemStackOr`, `MemBelowSpOr`, `MemBelowBoundOr`, `StepFrame`, `memEqOutside`, and `AccMemUnchanged` to close read-after-write, disjoint-offset, cross-struct, and full `S.read s' p = { S.read s p with f := v }` goals in one line.
 - `PureMathAuto`: kernel-proved floor/ceil/conservation/bps lemmas (`mul_div_add_mul_div_le`, `sub_floor_mul_ge`, `ceil_mul_div_ge`, `sum_conserved_of_transfer`, `bps_scale_le`, `bps_complement_sum`, `sat_sub_add_cancel_of_le`, `u64_add_sub_cancel`, `div_le_of_mul_le`, `le_div_of_mul_le`) + `svm_nat_div` / `u64_div_bounds` tactics.
 
+**C9. Forward symbolic transaction evaluator & `AgaveStep` compiler (`LeanSVM.Verify.TxForward`; explicit `import LeanSVM.Verify.TxForward`).** Standalone import (namespace `LeanSVM.Verify.TxForward`, imports `TxBuilderAuto`, `WireAuto`, `PeelFrameAuto`, `ExecAuto`, `Hygiene`):
+- `TxExecState W m s r t` / `TxExecution W m s P`: rich forward execution certificates threading `MemStackOr`, `spGe`/`StackRoom`, `slotEq`, `clockUnixTs`, and `clockEpoch` across all `fwd_*` primitive combinators (`fwd_parse*`, `fwd_unpack*`, `fwd_load/store*`, `fwd_check*`, `fwd_checked*64`, `fwd_mulDiv64`, `fwd_pubkeyCopy`, `fwd_zeroWords`, `fwd_stackAlloc`, `fwd_getClock*`, `fwd_dispatch_eq`).
+- `svm_fwd_step` / `svm_fwd` (`using [h1, h2]`): O(1) hash-table `Lean.Meta` forward symbolic evaluator stepping `SolanaM` goals (`m s = .ok r s'`, `∃ t, …`, `ExecOk`, `ExecFramed`, `TxExecState`, `TxExecution`).
+- `svm_tx_step b [dirty […]] [using […]]`: end-to-end `ProgramAgaveStep` compiler tactic going through the real `ProgramAgaveStep.targetTx` (`AgaveTxBounds` + `CommitCoverage` + `MultiSlotPost` + `CleanAccounts`).
+- `fwd_to_agaveStep` / `fwd_to_agaveTrace_{snoc,cons}` + `commitSlot_read{U8,U16,U32,U64,Pubkey,Struct,StructAt}` / `commitSlot_{dataSize,meta}`: direct committed-slot ByteArray readbacks without manual `sliceBytes`/`Array.ofFn` unfolding.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean
@@ -285,7 +291,7 @@ Fails on unconstrained existentials and non-`[propext, Classical.choice, Quot.so
 
 ### 3.5 Module Map & Full API Reference
 
-See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–23 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`, `WireAuto`, `HandlerAuto`, `StructFrameAuto`). Core modules:
+See [`references/api-cheatsheet.md`](references/api-cheatsheet.md) for the complete symbol-by-symbol API reference (§1–7 core modules; §8–24 Typed DSL, `TxCommitFrame`, `SvmPeel`, `MathAuto`, `Hygiene`, `FrameAuto`, Token-2022, `ExecAuto`, `PeelFrameAuto`, `TxBuilderAuto`, `WireAuto`, `HandlerAuto`, `StructFrameAuto`, `TxForward`). Core modules:
 - `LeanSVM.Verify.Memory` — `Pubkey`, SPL Token v1 constants/accessors, `inSpan`/`spansDisjoint`/`memEqRange`/`memEqOutside`, stack discipline.
 - `LeanSVM.Verify.Pure` — `PureM` combinators & instances for all read-only primitives & `Input.parse*`.
 - `LeanSVM.Verify.Specs` — `LawfulMonad SolanaM`, `WP`/`WPMonad`, `_ok_iff`/`_succeeds`, `@[spec]` triples.

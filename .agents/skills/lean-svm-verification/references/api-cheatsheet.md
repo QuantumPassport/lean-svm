@@ -341,3 +341,16 @@ Standalone import (not in `import LeanSVM.Verify`); imports `TypedStruct`, `Hand
 | `svm_field_eq` | Extends `svm_raw_read` to full `svm_struct` `S.read s' p = { S.read s p with f := v }` and field projection equalities using `svm_layout_ctx` disjointness. |
 | `PureMathAuto.{mul_div_add_mul_div_le,sub_floor_mul_ge,ceil_mul_div_ge,sum_conserved_of_transfer,bps_scale_le,bps_complement_sum,sat_sub_add_cancel_of_le,u64_add_sub_cancel,div_le_of_mul_le,le_div_of_mul_le}` | Kernel-proved DeFi floor/ceil/bps/transfer-conservation lemmas. |
 | `svm_nat_div`, `u64_div_bounds` | Tactics discharging `Nat`/`UInt64` floor/ceil division & monotonicity bounds via `omega` + proved multiplication rules. |
+
+## 24. `TxForward` (`import LeanSVM.Verify.TxForward`)
+
+Standalone import (not in `import LeanSVM.Verify`); imports `TxBuilderAuto`, `WireAuto`, `PeelFrameAuto`, `ExecAuto`, `Hygiene`. Namespace `LeanSVM.Verify.TxForward`.
+
+| Symbol | Purpose |
+|---|---|
+| `TxExecState W m s r t`, `TxExecution W m s P`, `.{of_meta,weaken,stackStep,stackRoom,toExecOk,toExecFramed}` | Forward execution certificates bundling `run`, `MemStackOr`, `spGe`, `slotEq`, `clockUnixTs`, `clockEpoch`. |
+| `fwd_{of_eq,pure,bind,bind_pure,if_true,if_false,dispatch_eq,require,requireKeyEq,requireKeyNe}` | Compositional forward combinators & lawful-BEq dispatch selector. |
+| `fwd_{parseIxOnly,parse1..8,parseStrict1..8,unpack1..8,nextCursor,loadU*,rawLoadU*,readIxU*,loadPubkeyAt,storePubkeyAt,dataLen,isSigner,isWritable,isExecutable,lamports,pubkeyEq*,pubkeyIsZero*,check*,checked*64,mulDiv64,storeU*,rawStoreU*,addU64AtErr,subU64AtErr,pubkeyCopy,zeroWords,stackAlloc,log64,sysLogComputeUnits,getClock,getClockSlot}` | Complete kernel-proved primitive forward rules. |
+| `svm_fwd_step`, `svm_fwd` (`using […]`) | O(1) hash-table `Lean.Meta` forward evaluator over `m s = .ok r s'`, `∃ t, …`, `ExecOk`, `ExecFramed`, `TxExecState`, `TxExecution`. |
+| `svm_tx_step b [dirty […]] [using […]]` | End-to-end `ProgramAgaveStep` compiler via `ProgramAgaveStep.targetTx` (`AgaveTxBounds` + `CommitCoverage` + `MultiSlotPost`). |
+| `fwd_to_agaveStep`, `fwd_to_agaveTrace_{snoc,cons}`, `commitSlot_read{U8,U16,U32,U64,Pubkey,Struct,StructAt}`, `commitSlot_{dataSize,meta}` | Direct trace composition and committed-slot ByteArray readbacks (no manual `sliceBytes` unfolding). |
