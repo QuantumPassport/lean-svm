@@ -249,6 +249,99 @@ theorem entrypoint_withdraw_chain_sound {c : Chain} {metas : List TxAccMeta} {si
   have hAuthKey : (UserReceipt.readBytes u.receiptAcct.data).owner = u.userKey := by dsimp only [VaultAccs.Bundle.userPtr, VaultAccs.Bundle.userKey] at hOwn ⊢; rw [hPreR, hOwn]; exact hK
   exact ⟨u, v', r', hAuthKey ▸ u.user_signer, hCv, hCr, by rw [hRbV, hvNat, ← hPreV], by rw [hRbR, hrNat, ← hPreR]⟩
 
+/-! ### Agave deposit and withdrawal with committed readback -/
+
+private theorem wire_balance_instruction
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray}
+    {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 0)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (op : byteArrayRead ix 0 = 1 ∨ byteArrayRead ix 0 = 2)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c (commitTx c metas signers t) signers ∧
+    9 ≤ ix.size := by
+  have entryRun := run
+  have hTag : s.readU8 (env.toTxEnv.ixSlice.ptr + 0) = byteArrayRead ix 0 := by
+    change s.readU8 (afterAccsPtr ACC_MEM_LO (txAccSpecs c metas signers) + 8 + 0) = _
+    rw [env.hSer, serializeTxWithCpi_default]
+    have hByte := ChainLiveness.serializeTx_ix_readU8 c metas signers ix progId env.hBounds 0 (by omega)
+    rwa [show UInt64.ofNat 0 = 0 from rfl] at hByte
+  simp only [entrypoint, VaultAccs.unpack, unpack3, bind_assoc, pure_bind] at run
+  rcases op with tag | tag <;> rw [tag] at hTag <;>
+    svm_wire_handler run with env
+      using [@checkMagic, @processDeposit, @processWithdraw, @UserReceipt.require_owner] closing
+      refine ⟨env.target_step signed entryRun, ?_⟩
+      have hLen : (9 : UInt64) ≤ UInt64.ofNat ix.size := hreq
+      have hIxFits := env.hBounds.2.2
+      have hSize : ix.size < 2 ^ 64 := by omega
+      rw [UInt64.le_iff_toNat_le, UInt64.toNat_ofNat', Nat.mod_eq_of_lt hSize] at hLen
+      exact hLen
+
+private theorem read_balance_amount
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
+    (u : VaultAccs.Bundle c metas signers ix progId) (fits : 9 ≤ ix.size) :
+    u.tx.sPre.readU64 (afterAccsPtr ACC_MEM_LO u.tx.specs + 8 + 1) = byteArrayReadU64 ix 1 := by
+  have read := serializeTx_ix_readU64 (progId := progId) u.tx.hB (AccMemUnchanged.refl _ _ _) (off := 1) fits
+  rwa [show UInt64.ofNat 1 = 1 from rfl] at read
+
+/-- A successful deposit commits the encoded amount to both ledgers and frames every other existing account. -/
+theorem entrypoint_deposit_agave_step
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray}
+    {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 0)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (tag : byteArrayRead ix 0 = 1)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let c' := commitTx c metas signers t
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c c' signers ∧
+    ∃ u : VaultAccs.Bundle c metas signers ix progId, ∃ v' r' : ChainAcct,
+      let amount := byteArrayReadU64 ix 1
+      let vault := VaultState.readBytes u.vaultAcct.data
+      let receipt := UserReceipt.readBytes u.receiptAcct.data
+      let vault' := VaultState.readBytes v'.data
+      let receipt' := UserReceipt.readBytes r'.data
+      c'.accts u.vaultKey = some v' ∧ c'.accts u.receiptKey = some r' ∧
+      vault' = { vault with totalDeposits := vault.totalDeposits + amount } ∧
+      receipt' = { receipt with balance := receipt.balance + amount } ∧
+      vault'.totalDeposits.toNat + receipt'.balance.toNat =
+        vault.totalDeposits.toNat + receipt.balance.toNat + 2 * amount.toNat ∧
+      (∀ k, k ≠ u.vaultKey → k ≠ u.receiptKey → c.accts k ≠ none → c'.accts k = c.accts k) := by
+  obtain ⟨step, hSize⟩ := wire_balance_instruction env signed fits (Or.inl tag) run
+  have hRun := (env.hSer.trans (serializeTxWithCpi_default ..)) ▸ run
+  obtain ⟨u, v', r', hVault, hReceipt, hv, hr, hTotal, hClean⟩ :=
+    entrypoint_deposit_chain_conserves env.hBounds fits tag hRun
+  have hAmount := read_balance_amount u hSize
+  exact ⟨step, u, v', r', hVault, hReceipt, hAmount ▸ hv, hAmount ▸ hr, hAmount ▸ hTotal,
+    fun k hv hr hp => hClean k hv hr fun hn => (hp hn).elim⟩
+
+/-- A successful withdrawal is authorized by the receipt owner and debits both committed ledgers exactly. -/
+theorem entrypoint_withdraw_agave_step
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray}
+    {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 0)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (tag : byteArrayRead ix 0 = 2)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let c' := commitTx c metas signers t
+    let amount := (byteArrayReadU64 ix 1).toNat
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c c' signers ∧
+    ∃ u : VaultAccs.Bundle c metas signers ix progId, ∃ v' r' : ChainAcct,
+      (UserReceipt.readBytes u.receiptAcct.data).owner ∈ signers ∧
+      c'.accts u.vaultKey = some v' ∧ c'.accts u.receiptKey = some r' ∧
+      (VaultState.readBytes v'.data).totalDeposits.toNat + amount =
+        (VaultState.readBytes u.vaultAcct.data).totalDeposits.toNat ∧
+      (UserReceipt.readBytes r'.data).balance.toNat + amount =
+        (UserReceipt.readBytes u.receiptAcct.data).balance.toNat := by
+  obtain ⟨step, hSize⟩ := wire_balance_instruction env signed fits (Or.inr tag) run
+  have hRun := (env.hSer.trans (serializeTxWithCpi_default ..)) ▸ run
+  obtain ⟨u, v', r', hOwner, hVault, hReceipt, hv, hr⟩ :=
+    entrypoint_withdraw_chain_sound env.hBounds fits tag hRun
+  have hAmount := read_balance_amount u hSize
+  exact ⟨step, u, v', r', hOwner, hVault, hReceipt, hAmount ▸ hv, hAmount ▸ hr⟩
+
 /-! ### Typed getter peeling tests -/
 
 section GetterPeelTests

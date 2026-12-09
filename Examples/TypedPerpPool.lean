@@ -212,52 +212,67 @@ theorem processOpenSlot_spec {pp idx : Ptr} {side : UInt8} {qty margin price : U
 def slotLockedNat (sl : PositionSlot) : Nat :=
   if sl.active == 1 then sl.lockedMargin.toNat else 0
 
+private theorem sumLockedLoop_lt (base : Ptr) :
+    ∀ i acc, i < NUM_SLOTS →
+      sumLockedLoop base i acc = (do
+        let slot := base + i * PositionSlot.size
+        let active ← PositionSlot.get_active slot
+        if active == 1 then
+          let margin ← PositionSlot.get_lockedMargin slot
+          checkedAdd64 acc margin
+        else pure acc) >>= fun next => sumLockedLoop base (i + 1) next := by
+  intro i acc hi
+  conv => lhs; rw [sumLockedLoop]
+  simp only [hi, ↓reduceDIte, bind_assoc]
+  congr 1
+  funext active
+  split <;> simp only [*, bind_assoc, pure_bind]
+
+private theorem sumLockedLoop_ge (base : Ptr) :
+    ∀ i acc, ¬ i < NUM_SLOTS → sumLockedLoop base i acc = pure acc := by
+  svm_loop_eqs sumLockedLoop
+
 theorem sumLockedLoop_spec (pp : Ptr) {s s' : SvmState} {total : UInt64}
     (h : sumLockedLoop (pp + PoolHdr.size) 0 0 s = .ok total s') :
     s' = s ∧
     total.toNat = ((List.finRange NUM_SLOTS.toNat).map fun j =>
       slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat j.val))).sum := by
-  let stepInv : Nat → UInt64 → SvmState → Prop := fun k acc st =>
-    st = s ∧ acc.toNat = (((List.finRange NUM_SLOTS.toNat).take k).map fun j =>
-      slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat j.val))).sum
-  have hInv := u64CountLoop_inv NUM_SLOTS (sumLockedLoop (pp + PoolHdr.size)) stepInv
-    (fun i acc st r st' hGe hLe _ hL => by
-      have hEq : i = NUM_SLOTS.toNat := Nat.le_antisymm hLe hGe
-      subst hEq; unfold sumLockedLoop at hL
-      have hNot : ¬ (UInt64.ofNat NUM_SLOTS.toNat < NUM_SLOTS) := by
-        rw [UInt64.ofNat_toNat]; exact UInt64.lt_irrefl NUM_SLOTS
-      simp only [hNot, ↓reduceDIte, pure_ok_iff] at hL; exact ⟨hL.1, hL.2⟩)
-    (fun i acc st r st' hLt ⟨hSt, hAcc⟩ hL => by
-      rw [hSt] at hL; have hiU := u64_ofNat_lt_of_lt (bound := NUM_SLOTS) hLt
-      unfold sumLockedLoop at hL; simp only [hiU, ↓reduceDIte] at hL
-      rcases (bind_ok_iff ..).mp hL with ⟨act, s1, hAct, hL⟩
-      obtain ⟨hActEq, hs1⟩ := (PositionSlot.get_active_ok_iff ..).mp hAct; rw [hs1] at hL
-      have hSucc := u64_ofNat_succ_eq (bound := NUM_SLOTS) hLt
-      have hSlotEq : slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat i)) =
-          (if act == 1 then (PositionSlot.read s (pp + PoolHdr.size + UInt64.ofNat i * PositionSlot.size)).lockedMargin.toNat else 0) := by
-        unfold slotLockedNat TypedStructArray.readSlot TypedStructArray.slotPtr arraySlotPtr; simp [poolLayout, hActEq]
-      have hStep : ∃ nextAcc, nextAcc.toNat = acc.toNat +
-          slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat i)) ∧
-          sumLockedLoop (pp + PoolHdr.size) (UInt64.ofNat i + 1) nextAcc s = .ok r st' := by
-        rw [hSlotEq]
-        by_cases hc : (act == 1) = true
-        · simp only [hc, ↓reduceIte] at hL ⊢
-          rcases (bind_ok_iff ..).mp hL with ⟨m, s3, hM, hL⟩
-          obtain ⟨hMEq, hs3⟩ := (PositionSlot.get_lockedMargin_ok_iff ..).mp hM; rw [hs3] at hL
-          rcases (bind_ok_iff ..).mp hL with ⟨nextAcc, s2, hAdd, hRec⟩
-          obtain ⟨hs2, _, _, hAddNat⟩ := checkedAdd64_toNat hAdd; rw [hs2] at hRec
-          exact ⟨nextAcc, by rw [hAddNat, hMEq], hRec⟩
-        · simp only [hc, Bool.false_eq_true, ↓reduceIte] at hL ⊢
-          rcases (bind_ok_iff ..).mp hL with ⟨nextAcc, s2, hPure, hRec⟩
-          obtain ⟨hEq, hs2⟩ := (pure_ok_iff ..).mp hPure; rw [hs2] at hRec
-          exact ⟨nextAcc, by simp [hEq], hRec⟩
-      rcases hStep with ⟨nextAcc, hAccNext, hRec⟩
-      refine ⟨nextAcc, s, ⟨rfl, ?_⟩, by rwa [hSucc]⟩
-      rw [List.take_succ_eq_append_getElem (by simpa using hLt), List.map_append, List.sum_append,
-          List.map_singleton, List.sum_singleton, hAccNext, hAcc]; simp)
-    ⟨rfl, by simp⟩ h
-  dsimp only [stepInv] at hInv
-  rw [List.take_of_length_le (by simp : (List.finRange NUM_SLOTS.toNat).length ≤ NUM_SLOTS.toNat)] at hInv; exact hInv
+  let slots := (List.finRange NUM_SLOTS.toNat).map fun j =>
+    slotLockedNat (poolLayout.readSlot s pp (UInt64.ofNat j.val))
+  svm_loop_inv (sumLockedLoop_lt (pp + PoolHdr.size)) (sumLockedLoop_ge (pp + PoolHdr.size))
+    (fun i acc st => st = s ∧ acc.toNat = (slots.take i.toNat).sum)
+    (fun acc st => st = s ∧ acc.toNat = slots.sum)
+  · rintro i acc st next st' hi ⟨hState, hAcc⟩ hStep
+    subst st
+    obtain ⟨act, mid, hAct, hStep⟩ := (bind_ok_iff ..).mp hStep
+    obtain ⟨hAct, hMid⟩ := (PositionSlot.get_active_ok_iff ..).mp hAct
+    subst mid act
+    have hiNat : i.toNat < slots.length := by simpa [slots] using UInt64.lt_iff_toNat_lt.mp hi
+    have hSlot : slots[i.toNat] = slotLockedNat (poolLayout.readSlot s pp i) := by
+      simp [slots, UInt64.ofNat_toNat]
+    have hNext : st' = s ∧ next.toNat = acc.toNat + slots[i.toNat] := by
+      rw [hSlot]
+      change _ ∧ _ = _ + slotLockedNat (PositionSlot.read s (pp + PoolHdr.size + i * PositionSlot.size))
+      unfold slotLockedNat
+      split at hStep <;> rename_i hActive
+      · rw [ite_eq_left hActive]
+        obtain ⟨margin, mid, hMargin, hAdd⟩ := (bind_ok_iff ..).mp hStep
+        obtain ⟨hMargin, hMid⟩ := (PositionSlot.get_lockedMargin_ok_iff ..).mp hMargin
+        subst mid margin
+        obtain ⟨hState, _, _, hValue⟩ := checkedAdd64_toNat hAdd
+        exact ⟨hState, hValue⟩
+      · rw [ite_eq_right hActive]
+        obtain ⟨rfl, rfl⟩ := (pure_ok_iff ..).mp hStep
+        exact ⟨rfl, (Nat.add_zero _).symm⟩
+    rw [LoopAuto.idx_succ_toNat hi, List.take_succ_eq_append_getElem hiNat,
+      List.sum_append, List.sum_singleton, ← hAcc]
+    exact hNext
+  · rintro acc st result st' ⟨hState, hAcc⟩ hFin
+    subst st
+    obtain ⟨hResult, hPost⟩ := (pure_ok_iff ..).mp hFin
+    have hLength : slots.length ≤ NUM_SLOTS.toNat := by simp [slots]
+    rw [List.take_of_length_le hLength] at hAcc
+    exact ⟨hPost, (congrArg UInt64.toNat hResult).trans hAcc⟩
 
 private theorem peel_entrypoint {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
     {ix : ByteArray} {progId : Pubkey} (hB : AgaveTxBounds c metas signers ix) {sPost : SvmState}
@@ -354,6 +369,50 @@ theorem entrypoint_deposit_chain_conserves
   exact ⟨u, hFit10, u.user_signer, hNeKeys, hTokId,
     ⟨pool', hPC, by rw [hPH', hrHdr, ← hPreHdr'], by rw [hPL, hSlotListMid, ← hPreSlots]⟩,
     ⟨ua', hUC, hUL, hUA⟩, ⟨va', hVC, hVO, hVA⟩, hUnt⟩
+
+-- Expose the SDK's shared transfer executor to symbolic execution.
+local macro "transferCheckedExecutor" : term =>
+  pure (Lean.mkIdent (Lean.mkPrivateNameCore `LeanSVM.CPI `LeanSVM.CPI.cpiExecTransferChecked))
+
+open DispatchAuto in
+/-- A successful deposit checks the six-account prefix, invokes SPL Token without PDA seed groups,
+    and commits the destination slot as an Agave transaction. -/
+theorem entrypoint_deposit_agave_step
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 376)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (tag : byteArrayRead ix 0 = 1)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let c' := commitTx c metas signers t
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c c' signers ∧
+    6 ≤ metas.length ∧ env.isSigner 0 = true ∧ env.dataLen 1 = POOL_SIZE ∧
+    accKey s (env.slotPtr 5) = splTokenProgId ∧
+    (∃ vault : Fin metas.length, vault.val = 3 ∧ c'.accts (env.key vault) =
+      some (readChainAcctFromSlot t (env.key vault) (env.slotPtr 3) (env.acct vault).executable)) ∧
+    ∃ call pre, CpiCallSpec call pre t 0 ∧ call.infosLen = 4 ∧ call.seedsLen = 0 ∧
+      CpiCallSpec.programKey call pre = readPubkey pre (env.keyPtr 5) := by
+  have entryRun := run
+  have hTag : s.readU8 (env.toTxEnv.ixSlice.ptr + 0) = 1 := by
+    change s.readU8 (afterAccsPtr ACC_MEM_LO (txAccSpecs c metas signers) + 8 + 0) = 1
+    rw [env.hSer, serializeTxWithCpi_default]
+    have hByte := ChainLiveness.serializeTx_ix_readU8 c metas signers ix progId env.hBounds 0 (by omega)
+    rwa [show UInt64.ofNat 0 = 0 from rfl, tag] at hByte
+  simp only [entrypoint, PoolAccs.unpack, unpack6, readIxTag, bind_assoc, pure_bind] at run
+  svm_tx_env env
+  svm_peel_accounts run with env
+  svm_peel_cpi run using
+    [@dispatch4, @armDeposit, @checkMagic, @readIxU64, @readIxU8, @processDeposit,
+      @CPI.tokenTransferChecked, transferCheckedExecutor, @CPI.writeMeta, @CPI.writeAccountInfo]
+  have hReturn := SymExec.step_require run
+  have hPost := ((pure_ok_iff ..).mp hReturn.2).2
+  have hZero : cpi_rc = 0 := beq_iff_eq.mp hReturn.1
+  let vault : Fin metas.length := ⟨3, by omega⟩
+  have hWritable := env.writable_of_check (i := vault) (bne_iff_ne.mpr h_wr_3)
+  exact ⟨env.target_step signed entryRun, h_count, bne_iff_ne.mpr h_sig_0, h_len_1, htokProg,
+    ⟨vault, rfl, env.commit_writable vault t hWritable⟩,
+    ⟨_, _, hPost ▸ hZero ▸ h_cpi, rfl, rfl, CpiCallSpec.programKey_of_header (by assumption)⟩⟩
 
 theorem entrypoint_openSlot_chain_isolates
     {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}

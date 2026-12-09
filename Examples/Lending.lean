@@ -370,6 +370,74 @@ theorem lending_healthy_cannot_be_liquidated (colAmount colPrice maxLtvBps debt 
   unfold isHealthyNat at h
   omega
 
+open LeanSVM.Verify LoopAuto in
+private theorem zeroObligation_lt (p : Ptr) : ∀ (i : UInt64) (_ : Unit), i < 8 →
+    zeroWords p (i * 8) (UInt64.ofNat (8 - i.toNat)) =
+      storeU64 p (i * 8) 0 >>= fun _ => zeroWords p ((i + 1) * 8) (UInt64.ofNat (8 - (i + 1).toNat)) := by
+  intro i _ hi
+  have hiNat := UInt64.lt_iff_toNat_lt.mp hi
+  change i.toNat < 8 at hiNat
+  have hCount : (UInt64.ofNat (8 - i.toNat)).toNat = 8 - i.toNat :=
+    UInt64.toNat_ofNat_of_lt (by change 8 - i.toNat < 2 ^ 64; omega)
+  have hNonzero : (UInt64.ofNat (8 - i.toNat) == 0) = false := by
+    refine Bool.eq_false_iff.mpr fun h => ?_
+    have := congrArg UInt64.toNat (beq_iff_eq.mp h)
+    change (UInt64.ofNat (8 - i.toNat)).toNat = 0 at this
+    omega
+  have hNext : UInt64.ofNat (8 - i.toNat) - 1 = UInt64.ofNat (8 - (i + 1).toNat) := by
+    have hNextCount : (UInt64.ofNat (8 - (i + 1).toNat)).toNat = 8 - (i + 1).toNat :=
+      UInt64.toNat_ofNat_of_lt (by change 8 - (i + 1).toNat < 2 ^ 64; omega)
+    have hOne : (1 : UInt64) ≤ UInt64.ofNat (8 - i.toNat) := UInt64.le_iff_toNat_le.mpr (by
+      change 1 ≤ (UInt64.ofNat (8 - i.toNat)).toNat
+      omega)
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_sub_of_le _ _ hOne, hCount, hNextCount, idx_succ_toNat hi]
+    change 8 - i.toNat - 1 = 8 - (i.toNat + 1)
+    omega
+  conv => lhs; rw [zeroWords]
+  simp only [hNonzero, Bool.false_eq_true, ↓reduceDIte, hNext, UInt64.add_mul, UInt64.one_mul]
+
+private theorem zeroObligation_ge (p : Ptr) : ∀ (i : UInt64) (_ : Unit), ¬ i < 8 →
+    zeroWords p (i * 8) (UInt64.ofNat (8 - i.toNat)) = pure () := by
+  intro i _ hi
+  have hCount : 8 - i.toNat = 0 := by
+    have h := fun h => hi (UInt64.lt_iff_toNat_lt.mpr h)
+    change ¬ i.toNat < 8 at h
+    omega
+  rw [hCount, show UInt64.ofNat 0 = 0 from rfl]
+  unfold zeroWords
+  rfl
+
+open LeanSVM.Verify LoopAuto in
+/-- Zeroing a fresh obligation clears all eight words, regardless of their initial contents. -/
+theorem zeroObligation_words (p : Ptr) {s t : SvmState} (fit : p.toNat + 64 < 2 ^ 64)
+    (run : zeroWords p 0 (oSize >>> 3) s = .ok () t) :
+    ∀ j : UInt64, j < 8 → t.readU64 (p + j * 8) = 0 := by
+  have h : zeroWords p ((0 : UInt64) * 8) (UInt64.ofNat (8 - (0 : UInt64).toNat)) s = .ok () t := run
+  have hSpan : p.toNat + (8 : UInt64).toNat * (8 : UInt64).toNat ≤ 2 ^ 64 := Nat.le_of_lt fit
+  svm_loop_inv (zeroObligation_lt p) (zeroObligation_ge p)
+    (fun i _ st => ∀ j : UInt64, j < i → st.readU64 (p + j * 8) = 0)
+    (fun _ st => ∀ j : UInt64, j < 8 → st.readU64 (p + j * 8) = 0)
+  · intro i _ st _ st' hi hZero hStore j hj
+    obtain rfl := (storeU64_ok_iff ..).mp hStore
+    have hAddr : (p + i * 8).toNat = p.toNat + i.toNat * 8 := u64_stride_addr hSpan hi
+    have hiNat : i.toNat < 8 := UInt64.lt_iff_toNat_lt.mp hi
+    have hjNat : j.toNat < (i + 1).toNat := UInt64.lt_iff_toNat_lt.mp hj
+    rw [idx_succ_toNat hi] at hjNat
+    by_cases hji : j < i
+    · have hjLt := UInt64.lt_trans hji hi
+      have hOldAddr : (p + j * 8).toNat = p.toNat + j.toNat * 8 := u64_stride_addr hSpan hjLt
+      have hjiNat : j.toNat < i.toNat := UInt64.lt_iff_toNat_lt.mp hji
+      have hDisj : spansDisjoint (p + i * 8) 8 (p + j * 8) 8 :=
+        Or.inr (show (p + j * 8).toNat + 8 ≤ (p + i * 8).toNat by omega)
+      rw [readU64_writeU64_disjoint_span _ _ _ _ (by omega) (by omega) hDisj]
+      exact hZero j hji
+    · have hjEq : j = i := UInt64.toNat_inj.mp (by
+        have h : ¬ j.toNat < i.toNat := fun h => hji (UInt64.lt_iff_toNat_lt.mpr h)
+        omega)
+      subst j
+      exact readU64_writeU64_same' _ _ _
+
 /-- Formal `SvmState.mem` theorem: Fresh obligation initialization from ANY dirty 64-byte buffer
     (e.g. nonzero residual `oCol` / `oDebt`) ALWAYS zeroes both `oCol` and `oDebt`, so crediting
     `amount` yields `oCol = amount` and `oDebt = 0`! -/
@@ -386,22 +454,48 @@ theorem lending_initObligation_zero_inits_dirty_mem
         storeU64 oData oCol newCol) s = .ok () s') :
     s'.readU64 (oData + oCol) = amount ∧ s'.readU64 (oData + oDebt) = 0 := by
   svm_symexec h
-  have hn8 : (oSize >>> 3).toNat = 8 := by decide
-  have h0 : (0 : UInt64).toNat = 0 := rfl
-  have ⟨_, hz0, _⟩ := zeroWords_exact oData 0 (oSize >>> 3) s s₁ (by omega) hzero
-  have hO32 : (oData + oCol).toNat = oData.toNat + 32 := by
-    have : oCol.toNat = 32 := rfl
-    rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
-  have hO40 : (oData + oDebt).toNat = oData.toNat + 40 := by
-    have : oDebt.toNat = 40 := rfl
-    rw [UInt64.toNat_add, Nat.mod_eq_of_lt (by omega), this]
-  have hCol1 : s₁.readU64 (oData + oCol) = 0 :=
-    readU64_of_mem_zero s₁ (oData + oCol) (by omega) (fun x h1 h2 => hz0 x (by omega) (by omega))
-  have hDebt1 : s₁.readU64 (oData + oDebt) = 0 :=
-    readU64_of_mem_zero s₁ (oData + oDebt) (by omega) (fun x h1 h2 => hz0 x (by omega) (by omega))
+  have hZero := zeroObligation_words oData hvalid hzero
+  have hCol1 : s₁.readU64 (oData + oCol) = 0 := hZero 4 (by decide)
+  have hDebt1 : s₁.readU64 (oData + oDebt) = 0 := hZero 5 (by decide)
   have hCol4 : s₄.readU64 (oData + oCol) = s₁.readU64 (oData + oCol) := by svm_frame_close
   have hDebt' : s'.readU64 (oData + oDebt) = s₁.readU64 (oData + oDebt) := by svm_frame_close
   exact ⟨by rw [hs₅, SvmState.readU64_writeU64_same, hCol4, hCol1, UInt64.zero_add], by rw [hDebt', hDebt1]⟩
+
+open LeanSVM.Verify in
+/-- A successful `InitMarket` has three account slots and commits the checked writable market. -/
+theorem entrypoint_initMarket_agave_step
+    {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {progId : Pubkey} {s t : SvmState}
+    {curve : IsOffCurvePda} {pda allowed inbound : Pubkey → Prop} {guard : ByteArray → Prop}
+    (env : AgaveTxEnv c metas signers ix progId s 40)
+    (signed : ∀ key ∈ signers, allowed key ∧ ¬ curve key)
+    (fits : 1 ≤ ix.size) (tag : byteArrayRead ix 0 = 0)
+    (run : entrypoint ACC_MEM_LO s = .ok () t) :
+    let c' := commitTx c metas signers t
+    ProgramAgaveStep progId entrypoint curve pda allowed inbound guard c c' signers ∧ 3 ≤ metas.length ∧
+    ∃ market : Fin metas.length, market.val = 0 ∧ c'.accts (env.key market) =
+      some (readChainAcctFromSlot t (env.key market) (env.slotPtr 0) (env.acct market).executable) := by
+  have step := env.target_step (pda := pda) (inbound := inbound) (guard := guard) signed run
+  have hTag : s.readU8 (env.toTxEnv.ixSlice.ptr + 0) = 0 := by
+    change s.readU8 (afterAccsPtr ACC_MEM_LO (txAccSpecs c metas signers) + 8 + 0) = 0
+    rw [env.hSer, serializeTxWithCpi_default]
+    have hByte := ChainLiveness.serializeTx_ix_readU8 c metas signers ix progId env.hBounds 0 (by omega)
+    rwa [show UInt64.ofNat 0 = 0 from rfl, tag] at hByte
+  svm_peel_accounts run with env
+  have dispatch := SymExec.step_loadU8 run
+  rw [hTag] at dispatch
+  simp only [beq_self_eq_true, ↓reduceIte] at dispatch
+  obtain ⟨count, initRun⟩ := SymExec.step_require dispatch
+  have hCount : 3 ≤ metas.length := by
+    have hMin := UInt64.le_iff_toNat_le.mp (of_decide_eq_true count)
+    change 3 ≤ (UInt64.ofNat (txAccSpecs c metas signers).length).toNat at hMin
+    rwa [h_count_toNat, txAccSpecs_length] at hMin
+  unfold handleInitMarket at initRun
+  svm_symexec initRun 2
+  let market : Fin metas.length := ⟨0, by omega⟩
+  have writable : env.isWritable market.val = true :=
+    (SymExec.step_require (SymExec.step_isWritable initRun)).1
+  exact ⟨step, hCount, market, rfl, env.commit_writable market t (env.writable_of_check writable)⟩
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (LeanSVM.Verify.Hygiene.auditNamespace "Examples.Lending.")
