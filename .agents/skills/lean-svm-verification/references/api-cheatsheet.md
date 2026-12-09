@@ -382,15 +382,31 @@ exact ⟨c', tr₄.trace, received, tr₄.read hProtected ChainAcct.lamports⟩
 
 ## 25. `SymExec` (`import LeanSVM.Verify.SymExec`)
 
-Standalone import (not in `import LeanSVM.Verify`); imports `PeelFrameAuto`, `WireAuto`, `MathAuto`, `TypedStruct`, `Hygiene`. Namespace `LeanSVM.Verify.SymExec`.
+Import `LeanSVM.Verify.SymExec` explicitly. Its namespace is `LeanSVM.Verify.SymExec`.
 
-| Symbol | Purpose |
-|---|---|
-| `WSpan a n x`, `WSpan.iff_inSpan` | Exact mod-`2^64` write footprint (stores need no no-wrap premise; `svm_frame_close` converts to `inSpan`). |
-| `MemBelowBoundOr`, `MemBelowSpOr`, `SymFrame W s s'`, `withStackSp`, `SymFrame.{refl,trans,weaken,to_memStackOr,of_*,*_preserved}` | Composable relational frame (`mem`, `spLe`, `slotEq`) & read-preservation algebra. |
-| `step_*` | Guard-preserving bind eliminators for loads, stores, checks, arithmetic, syscalls, and DSL setters. |
-| `svm_symexec h [n] [using […]] [with hF hS]`, `svm_symexec_step h` (`+split`) | O(1) hash-table `Lean.Meta` symbolic executor naming `s₁, s₂, …`, preserving every guard, accumulating `hframe` + `hstack`. |
-| `svm_frame_close` | `Lean.Meta` BFS transitive frame-chainer closing multi-hop read preservation, read-after-write, `svm_struct`/codec reads, `accKey`/`accOwner`, `SymFrame`, `MemStackOr`, `MemBelowSpOr`, `AccMemUnchanged`, and `HdrEq` in one line. |
+- `WSpan a n x` covers the exact mod-`2^64` write footprint. `WSpan.iff_inSpan` converts it to
+  `inSpan` when the span is non-wrapping.
+- `MemBelowBoundOr`, `MemBelowSpOr`, `withStackSp`, `SymFrame W s s'` and its `refl`, `trans`,
+  `weaken`, `to_memStackOr`, `of_*`, and `*_preserved` lemmas compose memory and stack facts.
+- `svm_symexec h [n] [using […]] [with hF hS]` and `svm_symexec_step h` dispatch by action head
+  in O(1), keep guards, and accumulate `hframe : SymFrame …` and `hstack : StackStep …`.
+  Use `svm_symexec +split h` to split undecided branches.
+- `@[svm_symexec_rule]` registers a theorem in downstream imports. The theorem takes an explicit
+  `helper … s = .ok r s'` premise or a `(helper … >>= k) s = .ok r s'` premise. A bind rule
+  can return the successful continuation equation alongside facts, frames, and stack steps.
+  The latest active registration takes precedence over the built-in rule for the same head. A theorem in
+  `using [...]` takes precedence for that call, with the first listed theorem winning for a given head.
+  Pass the downstream helper definition in `using [...]` to inline it in place of its registered rule.
+  Use `attribute [local svm_symexec_rule]` for a section or `[scoped svm_symexec_rule]` with `open scoped`.
+- `svm_frame_close` and `svm_close_mem` close `SymFrame`, `MemStackOr`, `MemBelowSpOr`,
+  `MemBelowBoundOr`, `memEqOutside`, `AccMemUnchanged`, `HdrEq`, and preserved `readU8/16/32/64`,
+  `readPubkey`, `accKey`, `accOwner`, `svm_struct` and `TypedStructCodec.read` goals.
+  They trace local frames, state equations, and successful stores and pubkey copies. Supply `SpanValid`
+  and `spansDisjoint` hypotheses for the relevant spans, and `StackRoom` or an explicit bound when
+  projecting a frame relative to the stack pointer into `MemStackOr`. `StackStep` propagates that bound.
+  Supply an `Avoids` hypothesis when the write footprint is an opaque predicate.
+- `RuleRegistry.Rule`, `RuleRegistry.ofTheorem`, and `RuleRegistry.getRules` expose the indexed theorem,
+  the shared premise inspection used by the attribute and `using`, and the active downstream table.
 
 Additional primitive rules are available through the built-in dispatch table.
 
@@ -421,4 +437,11 @@ open LeanSVM.Verify.TxForward LeanSVM.Verify.SymExec
 #check @step_sysInvokeSignedC
 #check @step_sysGetClock
 #check @step_mulDiv64Ceil
+#check RuleRegistry.Rule
+#check RuleRegistry.Rule.thm
+#check RuleRegistry.Rule.bindForm
+#check RuleRegistry.ofTheorem
+#check RuleRegistry.getRules
+#check svmFrameClose
+#check svmCloseMem
 ```

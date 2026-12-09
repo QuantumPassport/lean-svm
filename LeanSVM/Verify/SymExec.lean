@@ -11,7 +11,7 @@
      guard-preserving one-step eliminators (`step_*`).
   4. `svm_symexec h`: a `TacticM` engine that dispatches on the head constant of the next
      action, keeps every guard, names intermediate states, and accumulates `SymFrame` and
-     `StackStep` hypotheses. Program helpers plug in with `svm_symexec h using [rule]`.
+     `StackStep` hypotheses. Register helper rules with `@[svm_symexec_rule]` or pass them with `using`.
   5. `svm_frame_close`: closes read-preservation, `SymFrame`, `MemStackOr`, `MemBelowSpOr`
      and `AccMemUnchanged` goals by breadth-first search over local frames and exact state
      equations, discharging disjointness with `omega`.
@@ -23,6 +23,7 @@ import LeanSVM.Verify.PeelFrameAuto
 import LeanSVM.Verify.WireAuto
 import LeanSVM.Verify.MathAuto
 import LeanSVM.Verify.Hygiene
+import LeanSVM.Verify.SymExecRules
 
 namespace LeanSVM.Verify.SymExec
 
@@ -347,14 +348,23 @@ theorem of_subU64AtErr {p o d err r : UInt64} (h : subU64At p o d err s = .ok r 
     SymFrame (WSpan (p + o) 8) s s' := by
   rw [((subU64At_ok_iff p o d err r s s').mp h).2.2.2]; exact of_writeU64 s _ _
 
-/-- `pubkeyCopy` writes exactly the 32 bytes at `dst`, even when `src` aliases `dst`. -/
-theorem of_pubkeyCopy {dst src : Ptr} (h : pubkeyCopy dst src s = .ok () s') :
-    SymFrame (WSpan dst 32) s s' := by
+private theorem pubkeyCopy_effects {dst src : Ptr} {u : Unit} (h : pubkeyCopy dst src s = .ok u s') :
+    memEqOutside s'.mem s.mem (WSpan dst 32) ∧ s'.stackSp = s.stackSp ∧ s'.slot = s.slot := by
+  cases u
   unfold pubkeyCopy rawLoadU64 rawStoreU64 at h
   simp only [Bind.bind, SolanaM.bind] at h
   cases h
-  exact ⟨fun _ hx => mem_write4x64_of_not_wspan s _ _ _ _ fun hw => hx (Or.inr hw),
-    Nat.le_refl _, rfl⟩
+  exact ⟨fun _ hx => mem_write4x64_of_not_wspan s _ _ _ _ hx, rfl, rfl⟩
+
+private theorem pubkeyCopy_frame {dst src : Ptr} {u : Unit} (h : pubkeyCopy dst src s = .ok u s') :
+    SymFrame (WSpan dst 32) s s' := by
+  obtain ⟨hm, hsp, hslot⟩ := pubkeyCopy_effects h
+  exact ⟨fun x hx => hm x (fun hw => hx (Or.inr hw)), Nat.le_of_eq (congrArg UInt64.toNat hsp), hslot⟩
+
+/-- `pubkeyCopy` writes exactly the 32 bytes at `dst`, even when `src` aliases `dst`. -/
+theorem of_pubkeyCopy {dst src : Ptr} (h : pubkeyCopy dst src s = .ok () s') :
+    SymFrame (WSpan dst 32) s s' :=
+  pubkeyCopy_frame h
 
 /-- `CPI.zeroWords` writes exactly `8 * nWords` bytes at `base + off`, without side conditions. -/
 theorem of_zeroWords {base off nWords : UInt64} (h : CPI.zeroWords base off nWords s = .ok () s') :
@@ -1067,6 +1077,11 @@ theorem stackSp_writePubkey (s : SvmState) (a : Ptr) (k : Pubkey) :
 theorem stackSp_toNat_of_eq {a b : SvmState} (h : b = a) : b.stackSp.toNat = a.stackSp.toNat :=
   h ▸ rfl
 
+private theorem storePubkeyAt_writeEq {p o : Ptr} {k : Pubkey} {u : Unit}
+    (h : storePubkeyAt p o k s = .ok u s') : s' = writePubkey s (p + o) k := by
+  cases u
+  exact (storePubkeyAt_ok_iff p o k s s').mp h
+
 end EngineLemmas
 
 /-! ### 6. The `svm_symexec` engine -/
@@ -1158,16 +1173,12 @@ private def ruleTable : List (Name × Name × Name) :=
 def builtinRules : Std.HashMap Name Rule :=
   ruleTable.foldl (fun m (k, t, f) => m.insert k ⟨t, f⟩) {}
 
-/-- A program-specific rule from `using [...]`: it summarises actions with head `op`. -/
-private structure UserRule where
-  op : Name
-  thm : Name
-  bindForm : Bool
+private abbrev RuleMap := Std.HashMap Name RuleRegistry.Rule
 
 private structure Ctx where
   cfg : Config
-  user : Array UserRule := #[]
-  inline : Array Name := #[]
+  rules : RuleMap
+  inline : Std.HashSet Name := {}
   frameName : Name := `hframe
   stackName : Name := `hstack
 
@@ -1190,6 +1201,25 @@ private def runParts? (ty : Expr) : Option (Expr × Expr × Expr × Expr × Expr
     | .app fn s => some (ty.appFn!.appFn!.appFn!, ty.appFn!.appFn!.appArg!, fn, s, ty.appArg!)
     | _ => none
   else none
+
+private def writeEqOfRun? (h fn s ok : Expr) : MetaM (Option Expr) := do
+  unless ok.isAppOfArity ``SvmStep.ok 3 do return none
+  if fn.isAppOfArity ``storePubkeyAt 3 then return some (← mkAppM ``storePubkeyAt_writeEq #[h])
+  let stores : List (Name × Nat × Name) :=
+    [(``rawStoreU8, 2, ``rawStoreU8_ok_iff), (``rawStoreU16, 2, ``rawStoreU16_ok_iff),
+     (``rawStoreU32, 2, ``rawStoreU32_ok_iff), (``rawStoreU64, 2, ``rawStoreU64_ok_iff),
+     (``storeU8, 3, ``storeU8_ok_iff), (``storeU16, 3, ``storeU16_ok_iff),
+     (``storeU32, 3, ``storeU32_ok_iff), (``storeU64, 3, ``storeU64_ok_iff)]
+  for (op, arity, thm) in stores do
+    unless fn.isAppOfArity op arity do continue
+    let iff ← mkAppM thm (fn.getAppArgs ++ #[ok.getArg! 1, s, ok.getArg! 2])
+    return some (← mkAppM ``Iff.mp #[iff, h])
+  return none
+
+private def shortName (c : Name) : Name :=
+  match c with
+  | .str _ s => Name.mkSimple ("h" ++ s)
+  | _ => `hop
 
 /-- Zeta, beta and matcher reduction at the head only. -/
 private def normHead : Nat → Expr → MetaM Expr
@@ -1309,12 +1339,23 @@ private def addSpFacts (g : MVarId) : MetaM MVarId := g.withContext do
     if t.isAppOfArity ``SymFrame 3 then
       let pf ← mkAppM ``SymFrame.spLe #[d.toExpr]
       hs := hs.push { userName := `hsp, type := ← inferType pf, value := pf }
-    else if let some (ty, lhs, rhs) := t.eq? then
-      if lhs.isFVar && ty.isConstOf ``SvmState && !rhs.isFVar then
-        let pf ← mkAppM ``congrArg #[spFun, d.toExpr]
-        hs := hs.push { userName := `hsp, type := ← Core.betaReduce (← inferType pf), value := pf }
+      continue
+    let pf? ← stackEq? d.toExpr t spFun
+    if let some pf := pf? then
+      hs := hs.push { userName := `hsp, type := ← Core.betaReduce (← inferType pf), value := pf }
   let (_, g) ← g.assertHypotheses hs
   return g
+where
+  stackEq? (h t spFun : Expr) : MetaM (Option Expr) := do
+    if let some (ty, _, _) := t.eq? then
+      if ty.isConstOf ``SvmState then return some (← mkAppM ``congrArg #[spFun, h])
+    if let some (_, _, fn, s, ok) := runParts? t then
+      if fn.isAppOfArity ``pubkeyCopy 2 && ok.isAppOfArity ``SvmStep.ok 3 then
+        let effects ← mkAppM ``SymFrame.pubkeyCopy_effects #[h]
+        let eq ← mkAppM ``And.left #[← mkAppM ``And.right #[effects]]
+        return some (← mkAppM ``congrArg #[mkConst ``UInt64.toNat, eq])
+      if let some eq ← writeEqOfRun? h fn s ok then return some (← mkAppM ``congrArg #[spFun, eq])
+    return none
 
 /-- Run `tac` on `g`; succeed only if it closes `g` without logging errors. -/
 def runQuiet (g : MVarId) (tac : TSyntax `tactic) : TacticM Bool := do
@@ -1693,8 +1734,8 @@ private def destruct : Nat → MVarId → FVarId → List Name → St → MetaM 
 
 /-! #### Main loop -/
 
-private def userRuleFor? (ctx : Ctx) (c : Name) : Option UserRule :=
-  ctx.user.find? (·.op == c)
+private def Ctx.hasRule (ctx : Ctx) (head : Name) : Bool :=
+  ctx.rules.contains head || builtinRules.contains head
 
 /-- Unfold a thin alias (or a `using` definition) of a recognised action. -/
 private def unfoldAction? (ctx : Ctx) (act : Expr) : MetaM (Option Expr) := do
@@ -1703,23 +1744,18 @@ private def unfoldAction? (ctx : Ctx) (act : Expr) : MetaM (Option Expr) := do
   let act' ← normHead 16 act'
   if ctx.inline.contains c then return some act'
   let some c' := act'.getAppFn.constName? | return none
-  if builtinRules.contains c' || (userRuleFor? ctx c').isSome then return some act'
+  if ctx.hasRule c' then return some act'
   -- two-level aliases (e.g. `svm_struct` setters over `storeU64`)
   if let some act'' ← unfoldDefinition? act' then
     let act'' ← normHead 16 act''
     if let some c'' := act''.getAppFn.constName? then
-      if builtinRules.contains c'' then return some act''
+      if ctx.hasRule c'' then return some act''
   return none
 
 private def recognised (ctx : Ctx) (act : Expr) : MetaM Bool := do
   let some c := act.getAppFn.constName? | return false
-  if builtinRules.contains c || (userRuleFor? ctx c).isSome then return true
+  if ctx.hasRule c then return true
   return (← unfoldAction? ctx act).isSome
-
-private def shortName (c : Name) : Name :=
-  match c with
-  | .str _ s => Name.mkSimple ("h" ++ s)
-  | _ => `hop
 
 private def loop (ctx : Ctx) : Nat → MVarId → St → TacticM (List MVarId)
   | 0, g, _ => return [g]
@@ -1771,12 +1807,12 @@ private def loop (ctx : Ctx) : Nat → MVarId → St → TacticM (List MVarId)
         return ← next (← stepWith ctx g st ``step_bind_assoc #[h] `hreq .anonymous)
       if c == ``ite && act.getAppNumArgs == 5 then
         return ← branch (act.getArg! 1) ``bind_ite_pos ``bind_ite_neg
+      if let some rule := ctx.rules[c]? then
+        if rule.bindForm then
+          return ← next (← stepWith ctx g st rule.thm #[h] (shortName c) valName)
+        return ← next (← stepWith ctx g st ``step_bind #[h] (shortName c) valName (some rule.thm))
       if let some rule := builtinRules[c]? then
         return ← next (← stepWith ctx g st rule.thm #[h] rule.fact valName)
-      if let some ur := userRuleFor? ctx c then
-        if ur.bindForm then
-          return ← next (← stepWith ctx g st ur.thm #[h] (shortName c) valName)
-        return ← next (← stepWith ctx g st ``step_bind #[h] (shortName c) valName (some ur.thm))
       if let some act' ← unfoldAction? ctx act then
         let fn'' := mkAppN hd (fn'.getAppArgs.set! 4 act')
         let g ← g.replaceLocalDeclDefEq st.h (mkApp3 eqC T (mkApp fn'' s) rhs)
@@ -1838,38 +1874,31 @@ where
 
 /-! #### Front end -/
 
-private def elabUsing (ts : Array Term) : TacticM (Array UserRule × Array Name) := do
-  let mut rules := #[]
-  let mut inline := #[]
+private def elabUsing (ts : Array Term) : TacticM (RuleMap × Std.HashSet Name) := do
+  let mut overrides : RuleMap := {}
+  let mut inline : Std.HashSet Name := {}
   for t in ts do
     let some c := (← Term.elabTerm t none).getAppFn.constName?
       | throwError "svm_symexec: `using` expects constants, got {t}"
     match ← getConstInfo c with
-    | .thmInfo info =>
-      let r? ← forallTelescopeReducing info.type fun xs _ => do
-        for x in xs.reverse do
-          let some (_, lhs, rhs) := (← inferType x).eq? | continue
-          unless rhs.isAppOf ``SvmStep.ok do continue
-          let .app fn _ := lhs.consumeMData | continue
-          if fn.isAppOfArity ``Bind.bind 6 then
-            if let some op := (fn.getArg! 4).getAppFn.constName? then
-              return some ({ op, thm := c, bindForm := true } : UserRule)
-          else if let some op := fn.getAppFn.constName? then
-            return some { op, thm := c, bindForm := false }
-        return none
-      let some r := r? | throwError "svm_symexec: `{c}` has no premise `op .. s = .ok r s'`"
-      rules := rules.push r
-    | _ => inline := inline.push c
+    | .thmInfo _ =>
+      let (head, rule) ← RuleRegistry.ofTheorem c
+      -- Preserve the first explicitly supplied theorem for a head.
+      overrides := overrides.insertIfNew head rule
+    | _ => inline := inline.insert c
+  let registered := inline.fold (fun rules head => rules.erase head) (RuleRegistry.getRules (← getEnv))
+  let rules := overrides.fold (fun rules head rule => rules.insert head rule) registered
   return (rules, inline)
 
 /-- Symbolically execute `h : prog s = .ok r s'`. Every guard is kept, mutating steps name the
     intermediate states (`s₁`, `s₂`, …) with their exact descriptions, and the frame
     `hframe : SymFrame W s sₖ` and stack ledger `hstack : StackStep s sₖ k` are accumulated.
     Stops at an unresolved branch (unless `+split`) or an unrecognised action.
+    Theorems tagged `@[svm_symexec_rule]` are available automatically.
 
     * `svm_symexec h 5` — at most 5 steps;
-    * `svm_symexec h using [rule, helperDef]` — `rule : helper .. s = .ok r s' → …` summarises
-      a helper; a definition is inlined;
+    * `svm_symexec h using [rule, helperDef]` — a theorem overrides the rule for its action head.
+      A downstream helper definition requests inlining instead of using its registered rule;
     * `svm_symexec h with hF hS` — names of the accumulators;
     * `svm_symexec +split h` — case-split branches the context does not decide. -/
 syntax (name := svmSymexec) "svm_symexec" optConfig ident (ppSpace num)?
@@ -1910,8 +1939,8 @@ private def initState (ctx : Ctx) (hv : FVarId) : MetaM St := do
 
 def runSymexec (cfg : Config) (h : Ident) (ts : Array Term) (fr sk : Option Ident) :
     TacticM Unit := withMainContext do
-  let (user, inline) ← elabUsing ts
-  let ctx : Ctx := { cfg, user, inline,
+  let (rules, inline) ← elabUsing ts
+  let ctx : Ctx := { cfg, rules, inline,
                      frameName := (fr.map (·.getId)).getD `hframe,
                      stackName := (sk.map (·.getId)).getD `hstack }
   let st ← initState ctx (← getFVarId h)
@@ -2077,6 +2106,7 @@ private structure Edge where
   region : Expr
   mem : Expr
   frame? : Option Expr := none
+  reverseFrame? : Option Expr := none
 
 private def lamRegion (bound W : Expr) : MetaM Expr :=
   withLocalDeclD `x (mkConst ``UInt64) fun x => do
@@ -2087,15 +2117,16 @@ private def stateOfMem? (e : Expr) : Option Expr :=
   let e := e.consumeMData
   if e.isAppOfArity ``SvmState.mem 1 then some e.appArg! else none
 
-private def edgeOf? (d : LocalDecl) : MetaM (Option Edge) := do
-  let t ← instantiateMVars d.type
-  let h := d.toExpr
+private def frameEdge (h W a b : Expr) : MetaM Edge := do
+  let sp ← mkAppM ``UInt64.toNat #[← mkAppM ``SvmState.stackSp #[a]]
+  return {
+    src := a, dst := b, region := ← lamRegion sp W
+    mem := ← mkAppM ``memEq_of_frame #[h], frame? := some h }
+
+private def edgeOf? (h t : Expr) : MetaM (Option Edge) := do
   let mk (thm : Name) := mkAppM thm #[h]
   if t.isAppOfArity ``SymFrame 3 then
-    let (W, a, b) := (t.getArg! 0, t.getArg! 1, t.getArg! 2)
-    let sp ← mkAppM ``UInt64.toNat #[← mkAppM ``SvmState.stackSp #[a]]
-    return some { src := a, dst := b, region := ← lamRegion sp W, mem := ← mk ``memEq_of_frame,
-                  frame? := some h }
+    return some (← frameEdge h (t.getArg! 0) (t.getArg! 1) (t.getArg! 2))
   if t.isAppOfArity ``MemBelowSpOr 3 then
     let (a, b, W) := (t.getArg! 0, t.getArg! 1, t.getArg! 2)
     let sp ← mkAppM ``UInt64.toNat #[← mkAppM ``SvmState.stackSp #[a]]
@@ -2114,11 +2145,30 @@ private def edgeOf? (d : LocalDecl) : MetaM (Option Edge) := do
     let some b := stateOfMem? (t.getArg! 0) | return none
     let some a := stateOfMem? (t.getArg! 1) | return none
     return some { src := a, dst := b, region := t.getArg! 2, mem := h }
+  if let some (_, _, fn, s, ok) := runParts? t then
+    if fn.isAppOfArity ``pubkeyCopy 2 && ok.isAppOfArity ``SvmStep.ok 3 then
+      let effects ← mk ``SymFrame.pubkeyCopy_effects
+      return some {
+        src := s, dst := ok.getArg! 2, region := ← mkAppM ``WSpan #[fn.getArg! 0, mkNatLit 32]
+        mem := ← mkAppM ``And.left #[effects], frame? := some (← mk ``SymFrame.pubkeyCopy_frame) }
+  let (h, t) ← match runParts? t with
+    | some (_, _, fn, s, ok) =>
+      if let some pf ← writeEqOfRun? h fn s ok then pure (pf, ← instantiateMVars (← inferType pf))
+      else pure (h, t)
+    | none => pure (h, t)
+  let mk (thm : Name) := mkAppM thm #[h]
   let some (ty, lhs, rhs) := t.eq? | return none
   if let (some b, some a) := (stateOfMem? lhs, stateOfMem? rhs) then
     return some { src := a, dst := b, region := ← mkFalseFn, mem := ← mk ``memEq_of_mem_eq }
-  unless ty.isConstOf ``SvmState && lhs.isFVar do return none
+  unless ty.isConstOf ``SvmState do return none
   let rhs := rhs.consumeMData
+  if lhs.isFVar && rhs.isFVar then
+    let region ← mkFalseFn
+    let hm ← mkAppM ``congrArg #[mkConst ``SvmState.mem, h]
+    return some {
+      src := rhs, dst := lhs, region, mem := ← mkAppM ``memEq_of_mem_eq #[hm]
+      frame? := some (← mkAppM ``SymFrame.of_eq #[h, region])
+      reverseFrame? := some (← mkAppM ``SymFrame.of_eq #[← mkEqSymm h, region]) }
   let writes : List (Name × Nat × Name × Name) :=
     [(``SvmState.writeU8, 1, ``memEq_of_eq_writeU8, ``SymFrame.of_eq_writeU8),
      (``SvmState.writeU16, 2, ``memEq_of_eq_writeU16, ``SymFrame.of_eq_writeU16),
@@ -2150,7 +2200,8 @@ private def collectEdges : MetaM (Array Edge) := do
   let mut out := #[]
   for d in ← getLCtx do
     if d.isImplementationDetail then continue
-    if let some e ← edgeOf? d then out := out.push e
+    let t := (← instantiateMVars d.type).consumeMData
+    if let some e ← edgeOf? d.toExpr t then out := out.push e
   return out
 
 /-- Simple paths from `src` to `dst`, shortest first. -/
@@ -2165,7 +2216,7 @@ private def paths (edges : Array Edge) (src dst : Expr) (undirected : Bool)
     if path.length ≥ 64 then continue
     for e in edges do
       if needFrame && e.frame?.isNone then continue
-      for fwd in (if undirected then [true, false] else [true]) do
+      for fwd in (if undirected || e.reverseFrame?.isSome then [true, false] else [true]) do
         let (u, v) := if fwd then (e.src, e.dst) else (e.dst, e.src)
         unless u == cur do continue
         if seen.contains v then continue
@@ -2182,8 +2233,12 @@ private def betaHyp (g : MVarId) (h : FVarId) : MetaM MVarId := g.withContext do
   if t == t' then return g
   g.replaceLocalDeclDefEq h t'
 
-/-- Close `False` from the `∨`-tree `h`; each atom against the local arithmetic. -/
-private def splitOrFalse : Nat → MVarId → FVarId → TacticM Bool
+private theorem inSpan_of_wspan_valid {p n x : Ptr} (hv : SpanValid p n) (hx : WSpan p n.toNat x) :
+    inSpan p n x :=
+  (WSpan.iff_inSpan (Nat.le_of_lt hv.2)).mp hx
+
+/-- Close `False` from the `∨`-tree `h` and membership in the read span. -/
+private def splitOrFalse (inside : FVarId) : Nat → MVarId → FVarId → TacticM Bool
   | 0, _, _ => return false
   | fuel + 1, g, h => g.withContext do
     let t := (← instantiateMVars (← h.getType)).consumeMData
@@ -2194,8 +2249,19 @@ private def splitOrFalse : Nat → MVarId → FVarId → TacticM Bool
       for sg in subs do
         let some (Expr.fvar f) := sg.fields[0]? | return false
         let g' ← betaHyp sg.mvarId f
-        unless ← splitOrFalse fuel g' f do return false
+        unless ← splitOrFalse inside fuel g' f do return false
       return true
+    let ht := (← instantiateMVars (← inside.getType)).consumeMData
+    if ht.isAppOfArity ``inSpan 3 then
+      let x := ht.getArg! 2
+      for d in ← getLCtx do
+        let hAvoid := (← instantiateMVars d.type).consumeMData
+        unless hAvoid.isAppOfArity ``WireAuto.CpiBufAuto.Avoids 3 do continue
+        let readSpan ← mkAppM ``inSpan #[hAvoid.getArg! 0, hAvoid.getArg! 1, x]
+        unless ← withReducible (isDefEq ht readSpan) do continue
+        unless ← withReducible (isDefEq t (mkApp (hAvoid.getArg! 2) x).headBeta) do continue
+        g.assign (mkApp3 d.toExpr x (mkFVar inside) (mkFVar h))
+        return true
     if ← arithClose g then return true
     -- dirty-data footprints of canonical slots
     if !(← instantiateMVars (← h.getType)).isAppOf ``TxCommitFrame.dirtyData then return false
@@ -2203,33 +2269,41 @@ private def splitOrFalse : Nat → MVarId → FVarId → TacticM Bool
 
 /-- Close `Avoids p n R` (or `∀ x, inSpan p n x → ¬ R x`). -/
 def avoidClose (g : MVarId) : TacticM Bool := do
+  if ← g.assumptionCore then return true
   let saved ← saveState
   try
     let (fvs, g) ← g.introN 3
     let g ← betaHyp g fvs[2]!
-    if ← splitOrFalse 32 g fvs[2]! then return true
+    if ← splitOrFalse fvs[1]! 128 g fvs[2]! then return true
     saved.restore; return false
   catch _ => saved.restore; return false
 
-/-- Close the disjunction goal from the atom `h`. -/
-private def disjClose : Nat → MVarId → FVarId → TacticM Bool
+/-- Try every target branch structurally before invoking the arithmetic solver. -/
+private def disjClose (arithmetic : Bool) : Nat → MVarId → FVarId → TacticM Bool
   | 0, _, _ => return false
   | fuel + 1, g, h => g.withContext do
     let t ← Core.betaReduce (← instantiateMVars (← g.getType)).consumeMData
     let hTy ← instantiateMVars (← h.getType)
-    if ← withReducible (isDefEq t hTy) then g.assign (mkFVar h); return true
+    if t == hTy || (← withReducible (isDefEq t hTy)) then g.assign (mkFVar h); return true
     if t.isAppOfArity ``Or 2 then
       let (l, r) := (t.getArg! 0, t.getArg! 1)
-      -- prefer the side that matches syntactically
       for (side, thm) in [(l, ``Or.inl), (r, ``Or.inr)] do
         let saved ← saveState
         let m ← mkFreshExprSyntheticOpaqueMVar side
-        if ← disjClose fuel m.mvarId! h then
+        if ← disjClose arithmetic fuel m.mvarId! h then
           g.assign (← mkAppOptM thm #[l, r, m]); return true
         saved.restore
       return false
     if t.consumeMData.isConstOf ``True then g.assign (mkConst ``True.intro); return true
-    arithClose g
+    if t.isAppOfArity ``inSpan 3 && hTy.isAppOfArity ``WSpan 3 then
+      let len ← mkAppM ``UInt64.toNat #[t.getArg! 1]
+      let span ← mkAppM ``WSpan #[t.getArg! 0, len, t.getArg! 2]
+      if ← withReducible (isDefEq span hTy) then
+        let hvTy ← mkAppM ``SpanValid #[t.getArg! 0, t.getArg! 1]
+        let hv ← mkFreshExprSyntheticOpaqueMVar hvTy
+        if ← hv.mvarId!.assumptionCore then
+          g.assign (← mkAppM ``inSpan_of_wspan_valid #[hv, mkFVar h]); return true
+    if arithmetic then arithClose g else return false
 
 /-- Close `∀ x, R x → T x`. -/
 def inclClose (g : MVarId) : TacticM Bool := do
@@ -2250,7 +2324,9 @@ def inclClose (g : MVarId) : TacticM Bool := do
             let g' ← betaHyp sg.mvarId f
             unless ← go fuel g' f do return false
           return true
-        disjClose 32 g h
+        if ← disjClose false 128 g h then return true
+        if ← arithClose g then return true
+        disjClose true 128 g h
     if ← go 32 g fvs[1]! then return true
     saved.restore; return false
   catch _ => saved.restore; return false
@@ -2293,6 +2369,11 @@ def proveUnch (g : MVarId) : TacticM Unit := g.withContext do
 /-- `memEqOutside b.mem a.mem T` along local frames, widening every region into `T`. -/
 def proveMemEq (g : MVarId) (a b T : Expr) : TacticM Unit := g.withContext do
   let goal ← instantiateMVars (← g.getType)
+  if ← g.assumptionCore then return
+  if a == b then
+    let mem ← mkAppM ``SvmState.mem #[a]
+    g.assign (← mkAppM ``memEqOutside_refl #[mem, T])
+    return
   for path in paths (← collectEdges) a b true do
     let saved ← saveState
     try
@@ -2327,8 +2408,8 @@ def proveFrame (g : MVarId) : TacticM Unit := g.withContext do
     let saved ← saveState
     try
       let mut acc : Option Expr := none
-      for (e, _) in path do
-        let some fr := e.frame? | throwError "no frame"
+      for (e, fwd) in path do
+        let some fr := (if fwd then e.frame? else e.reverseFrame?) | throwError "no frame"
         acc ← match acc with
           | none => pure (some fr)
           | some x => some <$> mkAppM ``SymFrame.trans #[x, fr]
@@ -2401,7 +2482,7 @@ private def proveRead (g : MVarId) (thm : Name) : TacticM Unit := g.withContext 
     equations and stack facts, chaining intermediate states by breadth-first search. -/
 def frameClose (g : MVarId) : TacticM Unit := g.withContext do
   let t := (← instantiateMVars (← g.getType)).consumeMData
-  let t := t.consumeMData
+  if ← g.assumptionCore then return
   if t.isAppOfArity ``AccMemUnchanged 4 then return ← proveUnch g
   if t.isAppOfArity ``SymFrame 3 then return ← proveFrame g
   if t.isAppOfArity ``MemStackOr 3 then
@@ -2477,13 +2558,16 @@ end FrameClose
 /-- Close `s'.readU8/16/32/64 p = s.readU… p`, `readPubkey`, `accKey`, `accOwner`, typed struct
     reads, `AccMemUnchanged`, `HdrEq`, `SymFrame W s s'`, `MemStackOr s s' W`, `MemBelowSpOr` and
     `memEqOutside` goals. Local `SymFrame`/`MemBelowSpOr`/`MemStackOr`/`memEqOutside` frames and
-    exact state equations (`s₁ = s.writeU64 …`) are chained by breadth-first search; footprint
-    disjointness and inclusion are discharged by `omega` over spans, `SpanValid` facts and the
-    stack pointers of the intermediate states. -/
-elab "svm_frame_close" : tactic => do
+    exact state equations (`s₁ = s.writeU64 …`) and successful stores and pubkey copies are chained
+    by breadth-first search. Footprint disjointness and inclusion use `Avoids`, span geometry, and
+    the stack pointers of intermediate states. -/
+elab (name := svmFrameClose) "svm_frame_close" : tactic => do
   let g ← Lean.Elab.Tactic.getMainGoal
   FrameClose.frameClose g
   Lean.Elab.Tactic.replaceMainGoal []
+
+/-- Synonym for `svm_frame_close`. -/
+macro (name := svmCloseMem) "svm_close_mem" : tactic => `(tactic| svm_frame_close)
 
 /-! ### 9. Self-tests -/
 
@@ -2619,12 +2703,15 @@ private theorem bump_spec (acc : AccountView) (p : Ptr) (s s' : SvmState) (hv : 
   svm_symexec h using [bumpCounter_rule]
   exact ⟨by svm_frame_close, by svm_frame_close, hsigner⟩
 
+attribute [svm_symexec_rule] bumpCounter_rule
+
 /-- Inlining a helper definition instead, with renamed accumulators. -/
 private theorem bump_inline (acc : AccountView) (p : Ptr) (s s' : SvmState)
     (hv : SpanValid p 64) (h : handleBump acc p s = .ok () s') :
     SymFrame (inSpan p 16) s s' ∧ MathSpecs.StackStep s s' 0 := by
   unfold handleBump at h
   svm_symexec h using [bumpCounter] with hF hS
+  fail_if_success (have := hbumpCounter)
   exact ⟨by svm_frame_close, hS⟩
 
 /-! #### Test 4: rejections, each with an accepted twin -/
@@ -2698,6 +2785,61 @@ private theorem branch_split (p : Ptr) (s s' : SvmState) (h : branchy p s = .ok 
 
 private abbrev vaultCodec : TypedStructCodec Vault := svm_codec Vault
 
+/-- Fifteen steps including account guards, a registered helper, account writes and stack writes. -/
+private def updateVault (acc : AccountView) (base source delta : UInt64) : SolanaM Unit := do
+  checkSigner acc
+  checkWritable base
+  bumpCounter base
+  let count ← loadU64 base 0
+  let total ← checkedAdd64 count delta
+  storeU64 base 8 total
+  storeU8 base 16 1
+  storeU16 base 18 2
+  rawStoreU32 (base + 20) 3
+  pubkeyCopy (base + 24) (source + 32)
+  let buf ← stackAlloc 24
+  storeU64 buf 0 count
+  storeU64 buf 8 total
+  storeU64 base 56 delta
+  log64 count total delta 0 0
+
+private theorem updateVault_frame (acc : AccountView) (base other delta : UInt64) (s s' : SvmState)
+    (hw : SpanValid base 64) (hv : SpanValid other Vault.size)
+    (hd : spansDisjoint base 64 other Vault.size) (hr : MathSpecs.StackRoom s 24)
+    (h : updateVault acc base other delta s = .ok () s') :
+    SymFrame (inSpan base 64) s s' ∧ MemStackOr s s' (inSpan base 64) ∧
+      AccMemUnchanged s s' other Vault.size ∧ s'.readU64 other = s.readU64 other ∧
+      readPubkey s' (other + 32) = readPubkey s (other + 32) ∧
+      Vault.read s' other = Vault.read s other ∧ vaultCodec.read s' other = vaultCodec.read s other := by
+  unfold updateVault at h
+  svm_symexec h
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> svm_frame_close
+
+/-- Chain raw successful writes, a symbolic footprint and a state alias, using the earlier stack bound. -/
+private theorem mixed_writes {α : Type} (codec : TypedStructCodec α) {s₀ s₁ s₂ s₃ s₄ s₅ s₆ : SvmState}
+    {base other len : Ptr} {u : Unit} (hv : SpanValid base len) (hr : MathSpecs.StackRoom s₀ 0)
+    (hs : MathSpecs.StackStep s₀ s₁ 8) (ho : SpanValid other codec.size)
+    (hd : spansDisjoint base len other codec.size) (hlen : 64 ≤ len.toNat)
+    (h₁ : SymFrame (WSpan base len.toNat) s₁ s₂) (h₂ : storeU64 base 8 5 s₂ = .ok () s₃)
+    (h₃ : pubkeyCopy (base + 16) other s₃ = .ok u s₄) (h₄ : s₄ = s₅)
+    (h₅ : SymFrame (WSpan (base + 48) 8) s₅ s₆) :
+    SymFrame (inSpan base len) s₁ s₆ ∧ MemStackOr s₁ s₆ (inSpan base len) ∧
+      AccMemUnchanged s₁ s₆ other codec.size ∧ codec.read s₆ other = codec.read s₁ other := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> svm_close_mem
+
+private theorem small_reads {s₀ s₁ s₂ : SvmState} {base : Ptr} (hv : SpanValid base 32)
+    (h : rawStoreU32 base 7 s₀ = .ok () s₁) (he : s₂ = s₁.writeU16 (base + 4) 9) :
+    s₂.readU8 (base + 8) = s₀.readU8 (base + 8) ∧
+      s₂.readU16 (base + 8) = s₀.readU16 (base + 8) ∧
+      s₂.readU32 (base + 8) = s₀.readU32 (base + 8) := by
+  refine ⟨?_, ?_, ?_⟩ <;> svm_close_mem
+
+private theorem opaque_footprint {α : Type} (codec : TypedStructCodec α) {W : Ptr → Prop}
+    {p : Ptr} {s t : SvmState} (hv : SpanValid p codec.size) (hs : MathSpecs.StackRoom s 0)
+    (hf : SymFrame W s t) (hw : WireAuto.CpiBufAuto.Avoids p codec.size W) :
+    codec.read t p = codec.read s p := by
+  svm_frame_close
+
 private theorem goal_kinds {s₀ s₁ s₂ s₃ s₄ : SvmState} {base other : Ptr} {acc : AccountView}
     {v : UInt64} (hv : SpanValid base 256) (ho : SpanValid other 64)
     (hd : spansDisjoint base 256 other 64) (ha : WireAuto.CpiBufAuto.inAccMem acc 88)
@@ -2766,6 +2908,7 @@ private def twice (p : Ptr) : SolanaM Unit := do
   storeU64 p 8 7
 
 /-- A rule in bind form, itself proved with the engine. -/
+@[svm_symexec_rule]
 private theorem twice_bind_rule {β : Type} {p : Ptr} {f : Unit → SolanaM β} {r : β}
     {s s' : SvmState} (h : (twice p >>= f) s = .ok r s') :
     ∃ s₁, twice p s = .ok () s₁ ∧ SymFrame (WSpan p 16) s s₁ ∧ f () s₁ = .ok r s' := by
@@ -2784,7 +2927,7 @@ private def useTwice (p : Ptr) : SolanaM Unit := do
 private theorem bind_rule_runs (p : Ptr) (s s' : SvmState) (hv : SpanValid p 64)
     (h : useTwice p s = .ok () s') : SymFrame (inSpan p 24) s s' := by
   unfold useTwice at h
-  svm_symexec h using [twice_bind_rule]
+  svm_symexec h
   svm_frame_close
 
 /-- A rule without a continuation stops the run instead of looping. -/
