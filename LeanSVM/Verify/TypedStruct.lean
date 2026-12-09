@@ -170,6 +170,31 @@ theorem storeU64_writesWithin {base sz off v : UInt64}
   WritesWithin.weaken (fun _ hx => hv.inSpan_sub hFit hx)
     (WritesWithin.storeU64 base off v (hv.field_noWrap hFit).2.1)
 
+theorem storePubkeyAt_ok_iff (base off : UInt64) (v : Pubkey) (s s' : SvmState) :
+    storePubkeyAt base off v s = .ok () s' ↔ s' = writePubkey s (base + off) v := by
+  unfold storePubkeyAt writePubkey
+  simp only [bind_ok_iff, storeU64_ok_iff,
+    ← u64_add_assoc base off 8, ← u64_add_assoc base off 16, ← u64_add_assoc base off 24]
+  constructor
+  · rintro ⟨_, _, rfl, _, _, rfl, _, _, rfl, rfl⟩; rfl
+  · intro h; subst h; exact ⟨(), _, rfl, (), _, rfl, (), _, rfl, rfl⟩
+
+theorem storeU8_self_ok (base off : UInt64) (v : UInt8) (s : SvmState) :
+    LeanSVM.storeU8 base off v s = .ok () (s.writeU8 (base + off) v) := rfl
+
+theorem storeU16_self_ok (base off : UInt64) (v : UInt16) (s : SvmState) :
+    LeanSVM.storeU16 base off v s = .ok () (s.writeU16 (base + off) v) := rfl
+
+theorem storeU32_self_ok (base off : UInt64) (v : UInt32) (s : SvmState) :
+    LeanSVM.storeU32 base off v s = .ok () (s.writeU32 (base + off) v) := rfl
+
+theorem storeU64_self_ok (base off v : UInt64) (s : SvmState) :
+    LeanSVM.storeU64 base off v s = .ok () (s.writeU64 (base + off) v) := rfl
+
+theorem storePubkeyAt_self_ok (base off : UInt64) (v : Pubkey) (s : SvmState) :
+    storePubkeyAt base off v s = .ok () (writePubkey s (base + off) v) :=
+  (storePubkeyAt_ok_iff base off v s (writePubkey s (base + off) v)).mpr rfl
+
 theorem storePubkeyAt_writesWithin {base sz off : UInt64} {v : Pubkey}
     (hv : SpanValid base sz) (hFit : off.toNat + 32 ≤ sz.toNat) :
     WritesWithin (inSpan base sz) (storePubkeyAt base off v) := by
@@ -188,6 +213,113 @@ theorem storePubkeyAt_writesWithin {base sz off : UInt64} {v : Pubkey}
   exact WritesWithin.seqRight (storeU64_writesWithin hv h0)
     (WritesWithin.seqRight (storeU64_writesWithin hv h8)
       (WritesWithin.seqRight (storeU64_writesWithin hv h16) (storeU64_writesWithin hv h24)))
+
+theorem storePubkeyAt_writesWithin_span {base off : UInt64} {v : Pubkey}
+    (hNW : (base + off).toNat + 32 ≤ 2 ^ 64) :
+    WritesWithin (inSpan (base + off) 32) (storePubkeyAt base off v) := by
+  have h8L : (8 : UInt64).toNat = 8 := rfl
+  have h16L : (16 : UInt64).toNat = 16 := rfl
+  have h24L : (24 : UInt64).toNat = 24 := rfl
+  have h32L : (32 : UInt64).toNat = 32 := rfl
+  have ha8 : (base + (off + 8)).toNat = (base + off).toNat + 8 := by
+    rw [← u64_add_assoc, u64_add_toNat_noWrap (by omega), h8L]
+  have ha16 : (base + (off + 16)).toNat = (base + off).toNat + 16 := by
+    rw [← u64_add_assoc, u64_add_toNat_noWrap (by omega), h16L]
+  have ha24 : (base + (off + 24)).toNat = (base + off).toNat + 24 := by
+    rw [← u64_add_assoc, u64_add_toNat_noWrap (by omega), h24L]
+  have hw0 : WritesWithin (inSpan (base + off) 32) (LeanSVM.storeU64 base off v.w0) :=
+    WritesWithin.weaken (fun _ hx => by unfold inSpan at hx ⊢; omega)
+      (WritesWithin.storeU64 base off v.w0 (by omega))
+  have hw1 : WritesWithin (inSpan (base + off) 32) (LeanSVM.storeU64 base (off + 8) v.w1) :=
+    WritesWithin.weaken (fun _ hx => by unfold inSpan at hx ⊢; rw [ha8] at hx; omega)
+      (WritesWithin.storeU64 base (off + 8) v.w1 (by omega))
+  have hw2 : WritesWithin (inSpan (base + off) 32) (LeanSVM.storeU64 base (off + 16) v.w2) :=
+    WritesWithin.weaken (fun _ hx => by unfold inSpan at hx ⊢; rw [ha16] at hx; omega)
+      (WritesWithin.storeU64 base (off + 16) v.w2 (by omega))
+  have hw3 : WritesWithin (inSpan (base + off) 32) (LeanSVM.storeU64 base (off + 24) v.w3) :=
+    WritesWithin.weaken (fun _ hx => by unfold inSpan at hx ⊢; rw [ha24] at hx; omega)
+      (WritesWithin.storeU64 base (off + 24) v.w3 (by omega))
+  unfold storePubkeyAt
+  exact WritesWithin.seqRight hw0 (WritesWithin.seqRight hw1 (WritesWithin.seqRight hw2 hw3))
+
+theorem storeU8_memStackOr {base off : UInt64} {v : UInt8} {s s' : SvmState}
+    (h : LeanSVM.storeU8 base off v s = .ok () s') :
+    MemStackOr s s' (inSpan (base + off) 1) :=
+  MemStackOr.of_acc_writesWithin (WritesWithin.storeU8 base off v) h
+
+theorem storeU16_memStackOr {base off : UInt64} {v : UInt16} {s s' : SvmState}
+    (hNW : (base + off).toNat + 2 ≤ 2 ^ 64)
+    (h : LeanSVM.storeU16 base off v s = .ok () s') :
+    MemStackOr s s' (inSpan (base + off) 2) :=
+  MemStackOr.of_acc_writesWithin (WritesWithin.storeU16 base off v hNW) h
+
+theorem storeU32_memStackOr {base off : UInt64} {v : UInt32} {s s' : SvmState}
+    (hNW : (base + off).toNat + 4 ≤ 2 ^ 64)
+    (h : LeanSVM.storeU32 base off v s = .ok () s') :
+    MemStackOr s s' (inSpan (base + off) 4) :=
+  MemStackOr.of_acc_writesWithin (WritesWithin.storeU32 base off v hNW) h
+
+theorem storeU64_memStackOr {base off v : UInt64} {s s' : SvmState}
+    (hNW : (base + off).toNat + 8 ≤ 2 ^ 64)
+    (h : LeanSVM.storeU64 base off v s = .ok () s') :
+    MemStackOr s s' (inSpan (base + off) 8) :=
+  MemStackOr.of_acc_writesWithin (WritesWithin.storeU64 base off v hNW) h
+
+theorem storePubkeyAt_memStackOr {base off : UInt64} {v : Pubkey} {s s' : SvmState}
+    (hNW : (base + off).toNat + 32 ≤ 2 ^ 64)
+    (h : storePubkeyAt base off v s = .ok () s') :
+    MemStackOr s s' (inSpan (base + off) 32) :=
+  MemStackOr.of_acc_writesWithin (storePubkeyAt_writesWithin_span hNW) h
+
+theorem storeU8_stackSp {base off : UInt64} {v : UInt8} {s s' : SvmState}
+    (h : LeanSVM.storeU8 base off v s = .ok () s') : s'.stackSp = s.stackSp := by
+  rw [(storeU8_ok_iff base off v () s s').mp h]; rfl
+
+theorem storeU16_stackSp {base off : UInt64} {v : UInt16} {s s' : SvmState}
+    (h : LeanSVM.storeU16 base off v s = .ok () s') : s'.stackSp = s.stackSp := by
+  rw [(storeU16_ok_iff base off v () s s').mp h]; rfl
+
+theorem storeU32_stackSp {base off : UInt64} {v : UInt32} {s s' : SvmState}
+    (h : LeanSVM.storeU32 base off v s = .ok () s') : s'.stackSp = s.stackSp := by
+  rw [(storeU32_ok_iff base off v () s s').mp h]; rfl
+
+theorem storeU64_stackSp {base off v : UInt64} {s s' : SvmState}
+    (h : LeanSVM.storeU64 base off v s = .ok () s') : s'.stackSp = s.stackSp := by
+  rw [(storeU64_ok_iff base off v () s s').mp h]; rfl
+
+theorem storePubkeyAt_stackSp {base off : UInt64} {v : Pubkey} {s s' : SvmState}
+    (h : storePubkeyAt base off v s = .ok () s') : s'.stackSp = s.stackSp := by
+  rw [(storePubkeyAt_ok_iff base off v s s').mp h]; rfl
+
+theorem storeU8_preserves_meta {base off : UInt64} {v : UInt8} {s s' : SvmState}
+    (h : LeanSVM.storeU8 base off v s = .ok () s') :
+    s'.cpiTrace = s.cpiTrace ∧ s'.cpiHandler = s.cpiHandler ∧
+    s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
+  rw [(storeU8_ok_iff base off v () s s').mp h]; exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem storeU16_preserves_meta {base off : UInt64} {v : UInt16} {s s' : SvmState}
+    (h : LeanSVM.storeU16 base off v s = .ok () s') :
+    s'.cpiTrace = s.cpiTrace ∧ s'.cpiHandler = s.cpiHandler ∧
+    s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
+  rw [(storeU16_ok_iff base off v () s s').mp h]; exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem storeU32_preserves_meta {base off : UInt64} {v : UInt32} {s s' : SvmState}
+    (h : LeanSVM.storeU32 base off v s = .ok () s') :
+    s'.cpiTrace = s.cpiTrace ∧ s'.cpiHandler = s.cpiHandler ∧
+    s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
+  rw [(storeU32_ok_iff base off v () s s').mp h]; exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem storeU64_preserves_meta {base off v : UInt64} {s s' : SvmState}
+    (h : LeanSVM.storeU64 base off v s = .ok () s') :
+    s'.cpiTrace = s.cpiTrace ∧ s'.cpiHandler = s.cpiHandler ∧
+    s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
+  rw [(storeU64_ok_iff base off v () s s').mp h]; exact ⟨rfl, rfl, rfl, rfl⟩
+
+theorem storePubkeyAt_preserves_meta {base off : UInt64} {v : Pubkey} {s s' : SvmState}
+    (h : storePubkeyAt base off v s = .ok () s') :
+    s'.cpiTrace = s.cpiTrace ∧ s'.cpiHandler = s.cpiHandler ∧
+    s'.callerProgramId = s.callerProgramId ∧ s'.slot = s.slot := by
+  rw [(storePubkeyAt_ok_iff base off v s s').mp h]; exact ⟨rfl, rfl, rfl, rfl⟩
 
 theorem addU64At_spec_struct {base sz off d r : UInt64} {s s' : SvmState}
     (hv : SpanValid base sz) (hFit : off.toNat + 8 ≤ sz.toNat)
@@ -365,15 +497,50 @@ private structure FieldOps where
   accUnch : Term
   rb : Term
   pre : Term
-private def mkOps (w : Nat) (ty r rb g s go ss ww aw au rbT pr : Name) : FieldOps :=
+  setOkSelf : Term
+  memStackOr : Term
+  stackSp : Term
+  presMeta : Term
+private def mkOps (w : Nat) (ty r rb g s go ss ww aw au rbT pr so mo sp pm : Name) : FieldOps :=
   ⟨w, mkIdent ty, mkIdent r, mkIdent rb, mkIdent g, mkIdent s, mkIdent go, mkIdent ss,
-   mkIdent ww, mkIdent aw, mkIdent au, mkIdent rbT, mkIdent pr⟩
+   mkIdent ww, mkIdent aw, mkIdent au, mkIdent rbT, mkIdent pr,
+   mkIdent so, mkIdent mo, mkIdent sp, mkIdent pm⟩
 private def SvmFieldKind.ops : SvmFieldKind → FieldOps
-  | .u8 => mkOps 1 ``UInt8 ``LeanSVM.SvmState.readU8 ``LeanSVM.Verify.byteArrayRead ``LeanSVM.loadU8 ``LeanSVM.storeU8 ``LeanSVM.Verify.loadU8_ok_iff ``LeanSVM.Verify.storeU8_at_spec ``LeanSVM.Verify.storeU8_writesWithin ``LeanSVM.Verify.readU8_after_write ``LeanSVM.Verify.readU8_eq_of_accUnch ``LeanSVM.Verify.rb_u8_eq ``LeanSVM.Verify.pre_u8_eq
-  | .u16 => mkOps 2 ``UInt16 ``LeanSVM.SvmState.readU16 ``LeanSVM.Verify.byteArrayReadU16 ``LeanSVM.loadU16 ``LeanSVM.storeU16 ``LeanSVM.Verify.loadU16_ok_iff ``LeanSVM.Verify.storeU16_at_spec ``LeanSVM.Verify.storeU16_writesWithin ``LeanSVM.Verify.readU16_after_write ``LeanSVM.Verify.readU16_eq_of_accUnch ``LeanSVM.Verify.rb_u16_eq ``LeanSVM.Verify.pre_u16_eq
-  | .u32 => mkOps 4 ``UInt32 ``LeanSVM.SvmState.readU32 ``LeanSVM.Verify.byteArrayReadU32 ``LeanSVM.loadU32 ``LeanSVM.storeU32 ``LeanSVM.Verify.loadU32_ok_iff ``LeanSVM.Verify.storeU32_at_spec ``LeanSVM.Verify.storeU32_writesWithin ``LeanSVM.Verify.readU32_after_write ``LeanSVM.Verify.readU32_eq_of_accUnch ``LeanSVM.Verify.rb_u32_eq ``LeanSVM.Verify.pre_u32_eq
-  | .u64 => mkOps 8 ``UInt64 ``LeanSVM.SvmState.readU64 ``LeanSVM.Verify.byteArrayReadU64 ``LeanSVM.loadU64 ``LeanSVM.storeU64 ``LeanSVM.Verify.loadU64_ok_iff ``LeanSVM.Verify.storeU64_at_spec ``LeanSVM.Verify.storeU64_writesWithin ``LeanSVM.Verify.readU64_after_write ``LeanSVM.Verify.readU64_eq_of_accUnch ``LeanSVM.Verify.rb_u64_eq ``LeanSVM.Verify.pre_u64_eq
-  | .pubkey => mkOps 32 ``LeanSVM.Verify.Pubkey ``LeanSVM.Verify.readPubkey ``LeanSVM.Verify.byteArrayReadPubkey ``LeanSVM.Verify.loadPubkeyAt ``LeanSVM.Verify.storePubkeyAt ``LeanSVM.Verify.loadPubkeyAt_ok_iff ``LeanSVM.Verify.storePubkeyAt_spec ``LeanSVM.Verify.storePubkeyAt_writesWithin ``LeanSVM.Verify.readPubkey_after_write ``LeanSVM.Verify.readPubkey_eq_of_accUnch ``LeanSVM.Verify.rb_pubkey_eq ``LeanSVM.Verify.pre_pubkey_eq
+  | .u8 => mkOps 1 ``UInt8 ``LeanSVM.SvmState.readU8 ``LeanSVM.Verify.byteArrayRead
+    ``LeanSVM.loadU8 ``LeanSVM.storeU8 ``LeanSVM.Verify.loadU8_ok_iff
+    ``LeanSVM.Verify.storeU8_at_spec ``LeanSVM.Verify.storeU8_writesWithin
+    ``LeanSVM.Verify.readU8_after_write ``LeanSVM.Verify.readU8_eq_of_accUnch
+    ``LeanSVM.Verify.rb_u8_eq ``LeanSVM.Verify.pre_u8_eq
+    ``LeanSVM.Verify.storeU8_self_ok ``LeanSVM.Verify.storeU8_memStackOr
+    ``LeanSVM.Verify.storeU8_stackSp ``LeanSVM.Verify.storeU8_preserves_meta
+  | .u16 => mkOps 2 ``UInt16 ``LeanSVM.SvmState.readU16 ``LeanSVM.Verify.byteArrayReadU16
+    ``LeanSVM.loadU16 ``LeanSVM.storeU16 ``LeanSVM.Verify.loadU16_ok_iff
+    ``LeanSVM.Verify.storeU16_at_spec ``LeanSVM.Verify.storeU16_writesWithin
+    ``LeanSVM.Verify.readU16_after_write ``LeanSVM.Verify.readU16_eq_of_accUnch
+    ``LeanSVM.Verify.rb_u16_eq ``LeanSVM.Verify.pre_u16_eq
+    ``LeanSVM.Verify.storeU16_self_ok ``LeanSVM.Verify.storeU16_memStackOr
+    ``LeanSVM.Verify.storeU16_stackSp ``LeanSVM.Verify.storeU16_preserves_meta
+  | .u32 => mkOps 4 ``UInt32 ``LeanSVM.SvmState.readU32 ``LeanSVM.Verify.byteArrayReadU32
+    ``LeanSVM.loadU32 ``LeanSVM.storeU32 ``LeanSVM.Verify.loadU32_ok_iff
+    ``LeanSVM.Verify.storeU32_at_spec ``LeanSVM.Verify.storeU32_writesWithin
+    ``LeanSVM.Verify.readU32_after_write ``LeanSVM.Verify.readU32_eq_of_accUnch
+    ``LeanSVM.Verify.rb_u32_eq ``LeanSVM.Verify.pre_u32_eq
+    ``LeanSVM.Verify.storeU32_self_ok ``LeanSVM.Verify.storeU32_memStackOr
+    ``LeanSVM.Verify.storeU32_stackSp ``LeanSVM.Verify.storeU32_preserves_meta
+  | .u64 => mkOps 8 ``UInt64 ``LeanSVM.SvmState.readU64 ``LeanSVM.Verify.byteArrayReadU64
+    ``LeanSVM.loadU64 ``LeanSVM.storeU64 ``LeanSVM.Verify.loadU64_ok_iff
+    ``LeanSVM.Verify.storeU64_at_spec ``LeanSVM.Verify.storeU64_writesWithin
+    ``LeanSVM.Verify.readU64_after_write ``LeanSVM.Verify.readU64_eq_of_accUnch
+    ``LeanSVM.Verify.rb_u64_eq ``LeanSVM.Verify.pre_u64_eq
+    ``LeanSVM.Verify.storeU64_self_ok ``LeanSVM.Verify.storeU64_memStackOr
+    ``LeanSVM.Verify.storeU64_stackSp ``LeanSVM.Verify.storeU64_preserves_meta
+  | .pubkey => mkOps 32 ``LeanSVM.Verify.Pubkey ``LeanSVM.Verify.readPubkey
+    ``LeanSVM.Verify.byteArrayReadPubkey ``LeanSVM.Verify.loadPubkeyAt ``LeanSVM.Verify.storePubkeyAt
+    ``LeanSVM.Verify.loadPubkeyAt_ok_iff ``LeanSVM.Verify.storePubkeyAt_spec
+    ``LeanSVM.Verify.storePubkeyAt_writesWithin ``LeanSVM.Verify.readPubkey_after_write
+    ``LeanSVM.Verify.readPubkey_eq_of_accUnch ``LeanSVM.Verify.rb_pubkey_eq ``LeanSVM.Verify.pre_pubkey_eq
+    ``LeanSVM.Verify.storePubkeyAt_self_ok ``LeanSVM.Verify.storePubkeyAt_memStackOr
+    ``LeanSVM.Verify.storePubkeyAt_stackSp ``LeanSVM.Verify.storePubkeyAt_preserves_meta
 
 private structure ParsedSvmField where
   name : Name
@@ -407,8 +574,9 @@ private def parseFieldKind (stx : Syntax) : CommandElabM SvmFieldKind :=
   let szId := mkP "size"; let fsId := mkP "fieldSpans"; let fsDisjId := mkP "fieldSpans_disjoint"
   let readId := mkP "read"; let rbId := mkP "readBytes"; let agreeId := mkP "read_eq_of_mem_agree"
   let hvId := mkP "hv"; let hWId := mkP "hW"; let hEqId := mkP "hEq"; let hAgreeId := mkP "hAgree"
-  let baseId := mkP "base"; let sId := mkP "s"; let s1Id := mkP "s1"; let s2Id := mkP "s2"
-  let bId := mkP "b"; let hndId := mkP "hnd"
+  let baseId := mkP "base"; let ptrId := mkP "ptr"; let vId := mkP "v"
+  let sId := mkP "s"; let sPostId := mkP "s'"; let s1Id := mkP "s1"; let s2Id := mkP "s2"
+  let bId := mkP "b"; let hndId := mkP "hnd"; let hNWId := mkP "hNW"; let hOkId := mkP "h"
   let szLit : Term := Syntax.mkNumLit (toString maxEnd)
   elabCommand (← `(command| abbrev $szId : UInt64 := $szLit))
   for f in fields do
@@ -451,6 +619,47 @@ private def parseFieldKind (stx : Syntax) : CommandElabM SvmFieldKind :=
         (base : LeanSVM.Ptr) (v : $ty) ($hvId : LeanSVM.Verify.SpanValid base $szId) :
         LeanSVM.Verify.WritesWithin (LeanSVM.Verify.inSpan base $szId) ($setId base v) :=
       $ops.writesW $hvId (by decide)))
+    if f.kind == .u8 then
+      elabCommand (← `(command| theorem $(mkF "set_" f.name "_memStackOr")
+          ($ptrId : LeanSVM.Ptr) ($vId : $ty) ($sId $sPostId : LeanSVM.SvmState)
+          ($hOkId : $setId $ptrId $vId $sId = .ok () $sPostId) :
+          LeanSVM.Verify.MemStackOr $sId $sPostId (LeanSVM.Verify.inSpan ($ptrId + $fOffId) $wLit) :=
+        $ops.memStackOr $hOkId))
+    else
+      elabCommand (← `(command| theorem $(mkF "set_" f.name "_memStackOr")
+          ($ptrId : LeanSVM.Ptr) ($vId : $ty) ($sId $sPostId : LeanSVM.SvmState)
+          ($hNWId : ($ptrId + $fOffId).toNat + $wLit ≤ 2 ^ 64)
+          ($hOkId : $setId $ptrId $vId $sId = .ok () $sPostId) :
+          LeanSVM.Verify.MemStackOr $sId $sPostId (LeanSVM.Verify.inSpan ($ptrId + $fOffId) $wLit) :=
+        $ops.memStackOr $hNWId $hOkId))
+    elabCommand (← `(command| theorem $(mkF "set_" f.name "_memStackOr_struct")
+        ($ptrId : LeanSVM.Ptr) ($vId : $ty) ($sId $sPostId : LeanSVM.SvmState)
+        ($hvId : LeanSVM.Verify.SpanValid $ptrId $szId)
+        ($hOkId : $setId $ptrId $vId $sId = .ok () $sPostId) :
+        LeanSVM.Verify.MemStackOr $sId $sPostId (LeanSVM.Verify.inSpan $ptrId $szId) :=
+      LeanSVM.Verify.MemStackOr.of_acc_writesWithin
+        ($(mkF "set_" f.name "_writesWithin") $ptrId $vId $hvId) $hOkId))
+    elabCommand (← `(command| theorem $(mkF "set_" f.name "_stackSp")
+        ($ptrId : LeanSVM.Ptr) ($vId : $ty) ($sId $sPostId : LeanSVM.SvmState)
+        ($hOkId : $setId $ptrId $vId $sId = .ok () $sPostId) : ($sPostId).stackSp = ($sId).stackSp :=
+      $ops.stackSp $hOkId))
+    elabCommand (← `(command| theorem $(mkF "set_" f.name "_preserves_meta")
+        ($ptrId : LeanSVM.Ptr) ($vId : $ty) ($sId $sPostId : LeanSVM.SvmState)
+        ($hOkId : $setId $ptrId $vId $sId = .ok () $sPostId) :
+        ($sPostId).cpiTrace = ($sId).cpiTrace ∧ ($sPostId).cpiHandler = ($sId).cpiHandler ∧
+        ($sPostId).callerProgramId = ($sId).callerProgramId ∧ ($sPostId).slot = ($sId).slot :=
+      $ops.presMeta $hOkId))
+    elabCommand (← `(command| theorem $(mkF "set_" f.name "_succeeds")
+        ($ptrId : LeanSVM.Ptr) ($vId : $ty) ($sId : LeanSVM.SvmState)
+        ($hvId : LeanSVM.Verify.SpanValid $ptrId $szId) :
+        ∃ $sPostId:ident, $setId $ptrId $vId $sId = .ok () $sPostId ∧
+          $readId $sPostId $ptrId = { $readId $sId $ptrId with $(f.stxId):ident := $vId } ∧
+          LeanSVM.Verify.MemStackOr $sId $sPostId (LeanSVM.Verify.inSpan $ptrId $szId) ∧
+          ($sPostId).stackSp = ($sId).stackSp :=
+      let hOk : $setId $ptrId $vId $sId = .ok () _ := $ops.setOkSelf $ptrId $fOffId $vId $sId
+      ⟨_, hOk, ($(mkF "read_after_set_" f.name) $ptrId $vId $sId _ $hvId hOk).1,
+        $(mkF "set_" f.name "_memStackOr_struct") $ptrId $vId $sId _ $hvId hOk,
+        $(mkF "set_" f.name "_stackSp") $ptrId $vId $sId _ hOk⟩))
     if f.kind == .u64 then
       let addId := mkF "add_" f.name; let subId := mkF "sub_" f.name
       elabCommand (← `(command| @[inline] def $addId (base d : UInt64) (err : UInt64 := LeanSVM.Err.arithmeticOverflow) :

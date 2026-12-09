@@ -51,9 +51,10 @@ open ExtensionType
 /-- Extensions forbidden by the SDK's custody policy. -/
 @[inline] def isRejectedMintExtension (ty : UInt16) : Bool :=
   ty == TransferFeeConfig || ty == PermanentDelegate || ty == TransferHook ||
-  ty == NonTransferable || ty == Pausable || ty == PermissionedBurn ||
-  ty == ConfidentialTransferMint || ty == DefaultAccountState || ty == MintCloseAuthority ||
-  ty == ConfidentialMintBurn || ty == ScaledUiAmount
+  ty == NonTransferable || ty == InterestBearingConfig || ty == Pausable ||
+  ty == PermissionedBurn || ty == ConfidentialTransferMint ||
+  ty == ConfidentialTransferFeeConfig || ty == DefaultAccountState ||
+  ty == MintCloseAuthority || ty == ConfidentialMintBurn || ty == ScaledUiAmount
 
 /-- Match a key or an account owner against the canonical Token-2022 program. -/
 @[noinline] def keyIsToken2022 (key : Ptr) : SolanaM Bool := do

@@ -114,6 +114,7 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 | `Name.get_f`, `set_f`, `add_f`/`sub_f` (u64), `ptr_f`/`copy_f`/`eq_f`/`require_f`/`require_ne_f` (pubkey) | Zero-overhead `@[inline]` `SolanaM` accessors. |
 | `Name.get_f_ok_iff` and `SvmPeel.PureOp (Name.get_f base)` | A successful getter returns `(Name.read s base).f` and preserves `s`. The generated instance lets `svm_peel` and `svm_peel_all` peel any getter, including `pubkey`. |
 | `Name.read_after_set_f`, `read_after_add_f`, `read_after_sub_f`, `read_after_copy_f`, `set_f_writesWithin`, `require_f_ok_iff`, `require_ne_f_ok_iff` | Pure-record refinement. Write lemmas take `hv : SpanValid base Name.size`. |
+| `Name.set_f_memStackOr`, `set_f_memStackOr_struct`, `set_f_stackSp`, `set_f_preserves_meta`, `set_f_succeeds` | Auto-generated per-field (`u8`/`u16`/`u32`/`u64`/`pubkey`) write-frame (`MemStackOr`), `stackSp`/meta preservation, and forward totality + readback (`∃ s', set_f … = .ok () s' ∧ read s' = …`). |
 | `Name.read_eq_of_mem_agree`, `read_eq_of_memStackOr`, `read_eq_of_structMemWrites`, `readBytes_eq_read_pre`, `readBytes_commitTx` | Framing across `AccMemUnchanged` / `MemStackOr` / disjoint struct writes and `serializeTx`/`commitTx` byte readback. |
 | `loadPubkeyAt`, `storePubkeyAt`, `{storeU8,…,storePubkeyAt}_at_spec`, `*_writesWithin`, `readU*_after_write`, `readU*_eq_of_accUnch`, `SpanValid` | Generic building blocks the macro uses. |
 
