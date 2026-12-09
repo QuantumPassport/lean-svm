@@ -101,7 +101,7 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 
 ---
 
-> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, §19 `PeelFrameAuto`, and §20 `TxBuilderAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
+> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, §19 `PeelFrameAuto`, §20 `TxBuilderAuto`, and §21 `WireAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
 
 ## 8. `TypedStruct` — `svm_struct`
 
@@ -283,3 +283,16 @@ Standalone import (imports `ExecAuto`, `FrameAuto`, `Hygiene`); namespace `LeanS
 | `agaveStep_of_execOk`, `agaveStep_of_execFramed`, `agaveTrace_snoc`, `agaveTrace_snoc_execFramed`, `agaveTrace_cons_execFramed` | Lift `ExecOk` / `ExecFramed` straight into `ProgramAgaveStep` / `ProgramAgaveTrace` with `CleanAccounts` + `SlotReadback`. |
 | `mkIx1`, `mkIxU8`, `mkIxU8U64`, `mkIxU8U64U64`, `byteArrayReadU8` | Constructive instruction-data builders with `@[simp]` byte/word readback lemmas. |
 | `mkChainAcct`, `putChainAcct`, `putChainAcct_lookup_of_ne`, `setStructBytes`, `setStructBytes_readStruct`, `mkStructChainAcct`, `mkStructChainAcct_readStruct` | Account-database `ChainAcct` & typed-struct byte-buffer builders. |
+
+## 21. `WireAuto` (`import LeanSVM.Verify.WireAuto`)
+
+Standalone import (imports `FrameAuto`, `TypedCpi`, `SplTokenSpecs`, `Hygiene`); namespace `LeanSVM.Verify.WireAuto`.
+
+| Symbol | Purpose |
+|---|---|
+| `MultiSlotPost`, `SlotSpec`, `DirtySlotSet.commit`, `commit_dirty_and_clean`, `CleanView`, `lift_data_open` | Multi-slot commit lift yielding `CleanAccounts` + per-slot `SlotReadback`/`codec.readBytes` (or open `CleanView` without coverage). |
+| `commitCoverage_of_{readonly_or_mem,writable_present,present,slots}`, `CommitCoverage.mono` | Generic `CommitCoverage` builders for arbitrary `List (Fin n)` dirty sets. |
+| `MemStackOr.{to_dirty,chain_dirty,chain_dirty_mem,stack_then,then_stack}`, `dirtyData_subset_of_mem` | Multi-phase `MemStackOr` chaining & `dirtyData` widening (re-exported under `LeanSVM.Verify.MemStackOr`). |
+| `inAccMem`, `inAccMem_{sub,hdr_*,data,data_field,slot}`, `stackOnly_preserves_accMem`, `Avoids.{none,span,or,spans₂,spans₃,spans₄,clean_slot}` | CPI stack-buffer & disjoint-span account-memory framing (`CpiBufAuto`). |
+| `accMemUnchanged_outside_writes`, `readU{8,16,32,64}_outside_writes` | Generic read framing across `MemStackOr` + `Avoids` without manual `mem_writeU64_outside_span` chains. |
+| `svm_dirty_sub`, `svm_acc_read`, `svm_wire_commit` | Tactics for dirty-set inclusion, multi-hop account read/header equalities, and full `commitTx` lifting. |
