@@ -69,6 +69,17 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     else if op == 2 then processWithdraw vp rp uk amount
     else SolanaM.fail Err.invalidInstructionData
 
+/-- A withdrawal checks the receipt owner and available balance. Even for aliased pointers,
+all its writes stay within the two balance fields and preserve the stack budget. -/
+theorem processWithdraw_body {vp rp uk amount : UInt64} {s t : SvmState} {n : Nat}
+    (room : MathSpecs.StackRoom s n) (run : processWithdraw vp rp uk amount s = .ok () t) :
+    (UserReceipt.read s rp).owner = readPubkey s uk ∧ amount.toNat ≤ (UserReceipt.read s rp).balance.toNat ∧
+    MathSpecs.StackRoom t n ∧ MemStackOr s t (fun x =>
+      SymExec.WSpan (rp + UserReceipt.balanceOff) 8 x ∨ SymExec.WSpan (vp + VaultState.totalDepositsOff) 8 x) := by
+  unfold processWithdraw at run
+  svm_peel_body run using room
+  exact ⟨hkey, hsub, hroom, hmem⟩
+
 /-- A successful vault instruction checked the three leading accounts. The serialized transaction
 may contain additional metas, including duplicates of these accounts. -/
 theorem entrypoint_account_prefix {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
