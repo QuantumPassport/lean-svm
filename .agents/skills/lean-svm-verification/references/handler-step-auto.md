@@ -29,7 +29,7 @@ example (p delta result : UInt64) (s post : SvmState) (room : StackRoom s 32)
 | Action in this SDK | Evidence after peeling |
 |---|---|
 | `SolanaM.require` on a Boolean, `UInt8` or `UInt64` equality, or a decided proposition | `hreq` gives the guard. |
-| `requireKeyEq`, typed pubkey guards | `hkey` equates keys read in the current state. |
+| `requireKeyEq`, typed pubkey guards | `hkey` records key equality (`require_eq`) or inequality (`require_ne`) read in the current state. |
 | `unless p do fail e`, one-armed `if p then fail e` | `hguard` gives `p` or `¬p`. |
 | `loadU8/U16/U32/U64`, `ConstructiveAuto.loadI64`, `loadPubkeyAt` | The continuation receives the exact read. |
 | `AccountView.lamports`, `AccountView.dataLen` | The continuation receives the corresponding header word. |

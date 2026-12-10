@@ -101,7 +101,11 @@ Every theorem is pure Lean 4 kernel (`[propext, Classical.choice, Quot.sound]` O
 
 ---
 
-> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`) and §17 `Token2022Specs`. §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, §19 `PeelFrameAuto`, §20 `TxBuilderAuto`, and §21 `WireAuto` need explicit `import LeanSVM.Verify.<Module>`. Files: `LeanSVM/Verify/<Module>.lean`.
+> **Imports:** `import LeanSVM.Verify` includes §8–13 (all `Typed*`, `TxCommitFrame`, `SvmPeel`), §17 `Token2022Specs`,
+> §22 `HandlerAuto`, `ScopedPda`, and §26–§33 (`AgaveAuto`, `StructUpdateAuto`, `ConstructiveAuto`, `TxEnv`,
+> `DispatchAuto`, `LoopAuto`, `AccountFrameAuto`, `SplTransferAuto`, `TxCommitAuto`). Standalone imports are
+> §14 `MathAuto`, §15 `Hygiene`, §16 `FrameAuto`, §18 `ExecAuto`, §19 `PeelFrameAuto`, §20 `TxBuilderAuto`,
+> §21 `WireAuto`, §23 `StructFrameAuto`, §24 `TxForward`, and §25 `SymExec`. Files: `LeanSVM/Verify/<Module>.lean`.
 
 ## 8. `TypedStruct` — `svm_struct`
 
@@ -336,7 +340,8 @@ example (acc : AccountView) (s s' : SvmState)
 
 ## 23. `StructFrameAuto` (`import LeanSVM.Verify.StructFrameAuto`)
 
-Standalone import (not in `import LeanSVM.Verify`); imports `TypedStruct`, `HandlerAuto`, `WireAuto`, `MathAuto`, `Hygiene`. Namespace `LeanSVM.Verify.StructFrameAuto`.
+Standalone import (not in `import LeanSVM.Verify`); imports `HandlerAuto`, `MathAuto`, `WireAuto`, and
+`StructUpdateAuto` (plus `TypedStruct` and `Hygiene` transitively). Namespace `LeanSVM.Verify.StructFrameAuto`.
 
 | Symbol | Purpose |
 |---|---|
@@ -532,3 +537,173 @@ example {pid : Pubkey} {prog : SvmProgram} {off : IsOffCurvePda}
     TxForward.FramedAgaveTrace pid prog off pda signers inbound guard keep a c := by
   svm_agave_step [t₁, t₂]
 ```
+
+---
+
+## 27. `StructUpdateAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.StructUpdateAuto`. Reference: [struct-update-auto.md](struct-update-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `svm_struct_update`, `svm_pres_close` | Closes `{ pre with f := v }` updates, field readbacks, and frames. |
+| `svm_frame_close` | Proves `S.read t q = S.read s q` across frames/writes without arithmetic. |
+| `svm_struct_congr [h₀, …]` / `using […]` | Constructor congruence via fields, `StructMemWrites`, or zeroed spans. |
+| `StructLens.{after_store,preserved}` | Zero-WHNF record lens updating/preserving one field without unfolding. |
+| `FieldUpdate.{u8,u16,u32,u64,i64,pubkey}` | Per-field updates (plus `ByteEffect`, `codec_preserved`). |
+| `memcpy_step`, `zeroBytes_step`, `*_writesWithin` | Bulk `svm_symexec` rules (`storeI64`, `memcpy`, `memset`). |
+| `S.read_congr`, `read_of_{memEqOutside,writesWithin}` | Field-free whole-struct framing (`read_of_disjoint_write`). |
+| `S.set_f_read`, `set_f_writesWithin{_field,}` | Record update readback and field-precise `WritesWithin` footprints. |
+| `S.zero`, `zeroWords_read`, `zeroInit` | Zero record & `CPI.zeroWords` readback + frame (`size % 8 = 0`). |
+
+---
+
+## 28. `ConstructiveAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.ConstructiveAuto`. Reference: [constructive-auto.md](constructive-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `svm_fwd_run` (`using […]`) | Proves `∃ t, m s = .ok r t ∧ Post`; uses `[svm_fwd_rule]` (`local`/`scoped`). |
+| `{loadI64,storeI64,zeroBytes}_exec` | Forward specs (with `requireOwner`, `requireDataLen`, `mulDiv64Ceil_exec`). |
+| `TransferInputs`, `TransferPost` | SPL transfer inputs & `sourceBalance`/`destBalance`/`memory`/`unchanged`. |
+| `tokenTransferChecked{Signed,}_succeeds` | Constructive SPL transfer liveness (≥ 377B / ≥ 449B stack room). |
+| `tokenTransferChecked{Signed,}_exec_ok` | `TxExecution` / `ExecOk` certificates for classic SPL transfers. |
+| `agaveStep_of_exec`, `agaveTrace_snoc_of_exec` | Lift serialized runs into `ProgramAgaveStep` / `ProgramAgaveTrace`. |
+| `svm_constructive_tx` | Compiles `b dirty [slot, …]` or composes steps into `ProgramAgaveTrace`. |
+
+---
+
+## `ScopedPda` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.ScopedPda`. Domain-scoped, pigeonhole-safe PDA seed uniqueness (finite trace domains are
+unconditionally satisfiable and inhabited alongside `ConcreteIsOffCurvePda`).
+
+| Symbol | Purpose |
+|---|---|
+| `DomainScopedPdaUnique D progId seeds key` | Seed uniqueness deriving `key` under `progId`, scoped to `D`. |
+| `traceDomain`, `TraceNoForeignPdaCollision` | Finite-trace seed domain (`TracePdaCollisionFree`). |
+| `SignedCall`, `SignedCall.Derives` | Signed CPI call record (`seeds`, `progId`, `signer`) + derivation prop. |
+| `domainScoped_{of_targetSeedUnique,mono,pair}` | From `PdaTargetSeedUnique`, monotonicity, & 2-element domains. |
+| `signedCall_seeds_eq`, `trace_call_seeds_eq` | Proves `c.seeds = targetSeeds` for any in-domain deriving call. |
+| `pda3_domain_scoped_unique` | Scoped `(tag, key, bump)` uniqueness for `pda3SeedsBytes`. |
+| `ScopedPdaWorld`, `exists_concrete_pda_world_inhabitant` | Non-vacuity witness (scoped unique + off-curve PDA). |
+
+---
+
+## 29. `TxEnv` & `DispatchAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify` and `LeanSVM.Verify.DispatchAuto`. Reference: [dispatch-auto.md](dispatch-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `TxEnv c m sg ix pid s k (cpi := …)` | Bundles `hSer`, `hValid`, `hNodup`, `hStack : StackRoom s k`. |
+| `AgaveTxEnv …` | Extends `TxEnv` with `hBounds : AgaveTxBounds c m sg ix`. |
+| `svm_tx_env env` | Exposes serialization, validity, `disjoint_slots`, bounds, stack room. |
+| `{TxEnv,AgaveTxEnv}.iff_hypotheses` | Bidirectional unpack (plus `AgaveTxEnv.ofBounds`, `TxEnv.fwd_parseIxOnly`). |
+| `AgaveTxEnv.commit_{frame,modified,unmodified,writable}` | Commit readbacks & writable-slot lookup on `commitTx`. |
+| `svm_peel_prefix run with valid` | Peels `parseIxOnly`/`parseStrict3..8`, cursors & checks (`h_nd_i`..`h_magic_i`). |
+| `mkStrictBundle`, `TxSlotBundle.validInput` | Non-dup prefix bundle (dup suffix stubs OK) + `nonDup` check. |
+| `nonDup_of_marker_on_validInput` | Converts `mem p = nonDupMarker` on `ValidSerializedInput` to `nonDup`. |
+| `svm_peel_accounts run with …` | Peels `parseStrict3..8`, cursors, guards (`AccountCursorChain.of_valid`). |
+| `svm_peel_cpi run`, `CpiCallSpec` | Peels `sysInvokeSignedC` setup (`extract`, `metas`, `infos`, `signerSeeds`). |
+| `CpiCallSpec.{programKey_of_header,instructionData_of_header}` | Decoded CPI key/data (`frame`, `failed`). |
+| `svm_wire_handler run with env` | Compiles serialized handler runs to `ProgramAgaveStep` (`using`/`closing`). |
+
+---
+
+## 30. `LoopAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.LoopAuto`. Reference: [loop-auto.md](loop-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `svm_loop_eqs go` | Proves `hLt` / `hGe` unfolding equations for `UInt64` `[i, n)` loops. |
+| `svm_loop_step`, `svm_loop_fwd_step` | Step-goal closers (`svm_symexec` + `svm_frame_close`, or `svm_fwd_run`). |
+| `svm_loop_{frame,check,inv,fwd}` | Tactics for loop frame, read-only validation, invariants, forward runs. |
+| `u64_loop_{ind,inv,frame,writesWithin}` | Generic induction, invariant, frame, and `WritesWithin` loop principles. |
+| `u64_loop_{check,check_zero,check_frame}` | Validation loops (`s' = s ∧ ∀ j ∈ [i, n), Check j s`). |
+| `u64_loop_{fold,mut,mut_stride}` | Read-only folds (`u64Fold`, `_lt`, `_ge`) and stride array mutation. |
+| `u64_loop_{fwd,fwd_res,fwd_fold}` | Constructive `∃ s', go i a s = .ok r s' ∧ Post` forward loop rules. |
+| `idx_succ_{toNat,le}`, `idx_le_succ` | Overflow-free `(i + 1).toNat = i.toNat + 1` bounds. |
+| `u64_stride_{addr,span,disjoint}`, `readU64_eq_of_outside` | Stride pointer address arithmetic & disjoint readback. |
+
+---
+
+## 31. `AccountFrameAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.AccountFrameAuto`. Reference: [account-frame-auto.md](account-frame-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `AccRegion`, `.{Valid,Disjoint}` | `Ptr × UInt64` byte spans & pairwise `spansDisjoint`. |
+| `WallOf rs`, `DisjointSpans rs` | Union wall (`∨`) & `Pairwise` disjointness (`.perm`/`.swap`). |
+| `DisjointSpans.{refine,avoids_at}` | Split head region into sub-regions (`svm_within`) and index avoidance. |
+| `AccountFrameAuto.StepFrame W k s s'` | `MemBelowSpOr s s' W` + `StackStep s s' k` + `slotEq` (not `HandlerAuto`). |
+| `StepFrame.{refl,of_eq,trans,trans_same,trans_wall}` | Sequential composition over same/union/`WallOf` footprints. |
+| `StepFrame.{weaken,relax,mono,weaken_below}` | Weaken footprint/budget; drop scratch writes below `s.stackSp`. |
+| `StepFrame.{room_after,room_of_le,stackHi,seq}` | `StackRoom` propagation & `sPre_stackHi` stack bound. |
+| `StepFrame.{preserves_span,accMemUnchanged}` | Untouched spans & `AccMemUnchanged` extraction. |
+| `StepFrame.read{U8,U16,U32,U64,I64}_preserved` | Preserved scalar reads outside `W`. |
+| `StepFrame.read{Pubkey,Struct}_preserved` | Preserved pubkeys & structs (`readStruct_of_disjoint`). |
+| `StepFrame.{unchanged_at,region_unchanged}` | Disjoint-region `AccMemUnchanged` (plus `region_unchanged_at`). |
+| `StepFrame.{to_memStackOr,to_commitTx_dirty}` | Bridges to `MemStackOr`, `commitTx`, `to_dataFrame`. |
+| `StepFrame.{to_agave_commit,of_symexec}` | `AgaveTxEnv` bridge + rule packaging (`step_bind`, `step_run`). |
+| `svm_step_compose` (`[h₁, …] => h`) | Chains `StepFrame` / `SymFrame`+`StackStep` steps into union `=> h`. |
+| `svm_wall_sub`, `svm_disjoint_spans`, `svm_within` | Closes `W ⊆ V`, `DisjointSpans`, `∀ a ∈ ws, a.Within r`. |
+| `inDirtyDataSlots_of_{field,wspan}` | Maps `b.dataPtr i` field/`WSpan` writes into `b.inDirtyDataSlots`. |
+
+---
+
+## 32. `SplTransferAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.SplTransferAuto` (activates scoped `svm_symexec_rule`s for self + distinct + delegated +
+native-wSOL classic SPL Token transfers). Reference: [spl-transfer-auto.md](spl-transfer-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `spl_transfer_checked_{postgen_spec,signed_postgen_spec}` | Full SPL v1 state specs → `SplTransferPostGen`. |
+| `spl_transfer_checked_{full_spec,signed_full_spec}` | Lighter corollaries → `SplTransferEffect` + privileges. |
+| `SplTransferPostGen`, `SplSelfPre` | Bundles `effect`, `frame`, pre/post fields, distinct auth & `is_native`. |
+| `SplTransferEffect.{conserves,frame}` | `src + dst` balance conservation in all branches + outside byte frame. |
+| `SplTransferPrivileges`, `SplSignedPrivileges` | Unconditional (incl. self) writable + signer / exact PDA facts. |
+| `TransferGeometry{,.of_context}` | Distinct-optional geometry (plus `tokenTransferChecked{Signed,}_self_ok`). |
+| `step_splTransferChecked{Signed,}` | `@[scoped svm_symexec_rule]` overriding `AgaveAuto` rules on `open`. |
+| `spl_transfer_checked_handler_spec` | Exact handler bytes (`splTransferResultMem`, `SplDistinctEffect`). |
+| `splTransferResultMem_{delegateCleared,dstLamports}` | Cleared delegate allowance & native-wSOL lamports. |
+| `token2022_{tlv,mint_tlv}_guard_spec` | TLV specs (`requireNoExtension_spec`, `findExtensionOffset_zero_absent`). |
+| `rejected{Account,Mint}Extension_named` | Named rejected account (7) / mint (13) TLV extensions. |
+| `requireNonNativeAccount_spec`, `requireNotNativeMint_spec` | Native wSOL (`+109` `u32` = 0) & native-mint guards. |
+
+---
+
+## 33. `TxCommitAuto` (`import LeanSVM.Verify`)
+
+Open `LeanSVM.Verify.TxCommitAuto`. Reference: [tx-commit-auto.md](tx-commit-auto.md).
+
+| Symbol | Purpose |
+|---|---|
+| `ChainWireEnv.{of_execute,of_run,unpack}` | Recovers `slots`, `post`, `run`, `committed` from `executeChainTxn`. |
+| `CommitEffect.{ofStepFrame,weaken}` | Packages `StepFrame (wire.slots.inDirtyDataSlots dirty)` / `MemStackOr`. |
+| `CleanKey` | Rules out `key` in every dirty canonical writable slot (incl. dup stubs). |
+| `svm_commit_wire` (`with wire`) | Closes `(c'.acctOrEmpty (b.key j))` readbacks and `c'.accts key = c.accts key`. |
+| `commit_mem_to_acct`, `CommitReadback.of_lookup` | Committed account byte certificate + old metadata preservation. |
+| `CommitReadback.{byte,u32,u64,pubkey}` | Typed readbacks of committed account bytes (`commit_read_struct`). |
+| `commit_spl_balance`, `commit_spl_meta` | Classic SPL balance, mint, owner, state, delegate, close readbacks. |
+| `commit_unchanged_{other,clean_slot,readOnly}` | Preservation for `CleanKey`, clean slots, read-only keys. |
+
+## §34 `ConstructiveChainAuto` (`import LeanSVM.Verify.ConstructiveChainAuto`)
+- `ChainTxSetup`: bundles `ChainDataBounded`, account count, packet size, distinct keys (357 hb 8-acc setup).
+- `constructive_agave_step`, `ConstructiveChainTrace` (steps + `advanceSlot`, preserving `ChainDataBounded` and untouched accounts via `lookup`/`view`), `svm_chain_fwd`, `svm_agave_chain`, `svm_dirty_frame`, `svm_raw_close`.
+
+## §35 `CpiInvokeAuto` (`import LeanSVM.Verify.CpiInvokeAuto`)
+- Key-resolved CPI account metas, `ixData` reads, PDA signer-seed extraction, `invokeSigned_spec` (831 hb), `createAccount_pda_spec` (244 hb), `allocateWithSeeds_pda_spec`.
+
+## §36 `HandlerStepAuto` (`import LeanSVM.Verify.HandlerStepAuto`)
+- `svm_peel_body`, `svm_step_one`, `@[svm_step_spec]`: single-pass straight-line symbolic stepper for guards, loads/writes, checked math (`checkedDiv64`), syscalls, `StackRoom`, and `MemStackOr` (226 hb 15-step).
+
+## §37 `TypedArrayAuto` (`import LeanSVM.Verify.TypedArrayAuto`)
+- `ArrayLayout`, `StructArrayLens`, O(1) element/header disjointness & write-framing (`StepFrame`/`MemStackOr`), backward + constructive `arrayForAll` / `arrayFindFirst` / `arrayCount` / `arrayFold` (1,136 hb combined 8×64B).
+
+## §38 `SharePoolMath` (`import LeanSVM.Verify.SharePoolMath`)
+- `PoolConfig` + `PoolConfig.SafeOffset` (`vAssets ≤ vShares`, `safeOffset_inflation_no_profit`), `mintShares`/`redeemAssets`/`burnSharesForAssets`, `UInt64` checked bridges, `SharePoolTrace` (`late_depositor_cash_floor`, `pool_solvent_invariant`), `ExitReceipt` (`onDeposit`/`onRequestExit`/`onCancelExit`/`onExecuteExitCapped`, `trace_reward_window_capped`, `cumulative_partial_exits_le_cap`, `requireCooldownElapsed64`).
