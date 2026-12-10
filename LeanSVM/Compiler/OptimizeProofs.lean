@@ -3816,6 +3816,24 @@ def computeJumpThreadCert (f : Func) :
     if let some (p, _, _, _, _) := isDispatchBlock blk then
       if usedOnlyIn p blk.id then
         dParams := dParams.push p
+  -- Single-definition `constImm` facts `(d, v)`: `d` has exactly ONE definition counting function
+  -- params, block params and statement defs (exactly as `jumpThreadPass` counts them), so every
+  -- statement and every edge transfer preserves `(d, v)` (top-like seed for unreachable blocks).
+  let mut defCount : Std.HashMap VReg Nat := {}
+  for fp in f.params do
+    defCount := defCount.insert fp (defCount.getD fp 0 + 1)
+  for blk in f.blocks do
+    for bp in blk.params do
+      defCount := defCount.insert bp (defCount.getD bp 0 + 1)
+    for s in blk.stmts do
+      if let some d := s.defReg? then
+        defCount := defCount.insert d (defCount.getD d 0 + 1)
+  let mut singleDefConsts : List (VReg × UInt64) := []
+  for blk in f.blocks do
+    for s in blk.stmts do
+      if let .constImm d v := s then
+        if defCount.getD d 0 == 1 then
+          singleDefConsts := (d, v) :: singleDefConsts
   -- Forward dataflow intersection for per-block constant facts
   let mut inMap : Std.HashMap BlockId (Option (List (VReg × UInt64))) := {}
   inMap := inMap.insert 0 (some [])
@@ -3849,11 +3867,13 @@ def computeJumpThreadCert (f : Func) :
                   inMap := inMap.insert tgt (some joined)
                   changed := true
     if !changed then break
-  -- Any unreachable block defaults to `[]`; re-converge so `checkJumpThreadStep`'s
-  -- all-blocks inductive edge check holds on edges from unreachable blocks too.
+  -- Seed every unreachable block (e.g. dead blocks `forwardOpt` leaves for `cfgCleanup`) with the
+  -- single-definition `constImm` set rather than `[]`, then re-converge so `checkJumpThreadStep`'s
+  -- all-blocks inductive edge check holds on edges from unreachable blocks too. A `[]` seed would
+  -- wipe entry-block constants at any join a dead block jumps into, rejecting valid threaded edges.
   for b in f.blocks do
     if (inMap.getD b.id none).isNone then
-      inMap := inMap.insert b.id (some [])
+      inMap := inMap.insert b.id (some singleDefConsts)
   for _ in [0:f.blocks.size + 4] do
     let mut changed := false
     for b in f.blocks do
