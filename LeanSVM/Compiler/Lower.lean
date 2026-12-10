@@ -104,6 +104,7 @@ structure EscSummary where
   /-- Declaration name of the helper (diagnostics, inline retry). -/
   name       : String := ""
   decl       : Name := .anonymous
+  autoOutlined : Bool := false
   numVals    : Nat
   usesPack   : Bool
   fallible   : Bool
@@ -2272,7 +2273,7 @@ private def syscallBufs (sym : String) (len : Nat → Nat → Option (Nat × Nat
     List (Nat × Option (Nat × Nat) × Bool) :=
   let fixed (n : Nat) : Option (Nat × Nat) := some (n, n)
   if sym == "sol_log_" || sym == "sol_set_return_data" then [(0, len 1 1, false)]
-  else if sym == "sol_memcpy_" then [(0, len 2 1, true), (1, len 2 1, false)]
+  else if sym == "sol_memcpy_" || sym == "sol_memmove_" then [(0, len 2 1, true), (1, len 2 1, false)]
   else if sym == "sol_memset_" then [(0, len 2 1, true)]
   else if sym == "sol_memcmp_" then [(0, len 2 1, false), (1, len 2 1, false), (3, fixed 4, true)]
   else if sym == "sol_sha256" || sym == "sol_keccak256" || sym == "sol_blake3" then
@@ -2332,6 +2333,10 @@ private structure EscAbs where
   acc        : Std.HashMap Nat (Option (Int × Int)) := {}
   /-- Entry-point mode: only frame-access (stack layout) checks can fail. -/
   layoutOnly : Bool := false
+  /-- The entry shares its stack cursor with calls in SolanaM but has a separate sBPF frame. -/
+  hasCalls   : Bool := false
+  /-- First auto-outlined callee invoked by the analyzed function (for entry-mode inline retry). -/
+  autoCallee? : Option Name := none
   /-- The recorded `escape` is a frame-access (stack layout) failure. -/
   layoutEsc  : Bool := false
   /-- Entry-point mode: every distinct DEFINITE frame-access failure (reported together). -/
@@ -2370,14 +2375,16 @@ private def join (st : EscAbs) (v : VReg) (m : Nat) : EscAbs :=
 private def fail (st : EscAbs) (why : String) : EscAbs :=
   if st.escape.isSome || st.layoutOnly then st else { st with escape := some why, changed := true }
 
-/-- A frame-access failure. Entry-point mode (`layoutOnly`) keeps only `definite` ones: accesses
-    PROVABLY outside the buffer the pointer is derived from (the bottom frame has no inline
-    fallback, and its flow-insensitive provenance is too coarse to fail on unknown offsets). -/
+/-- A frame-access failure. Entry-point mode (`layoutOnly`) keeps `definite` ones AND unproved
+    direct `stackAlloc`-buffer accesses when the entry makes outlined calls (`hasCalls && direct`). -/
 private def failLayout (st : EscAbs) (why : String) (definite : Bool := false)
-    (culprit : Option Name := none) : EscAbs :=
+    (culprit : Option Name := none) (direct : Bool := false) : EscAbs :=
   if st.layoutOnly then
-    if !definite || st.layoutIssues.contains why || st.layoutIssues.size ≥ 16 then st
-    else { st with layoutIssues := st.layoutIssues.push why, culprit := st.culprit <|> culprit }
+    if (!definite && !(st.hasCalls && direct)) ||
+        st.layoutIssues.contains why || st.layoutIssues.size ≥ 16 then st
+    else
+      let cul := if definite then none else culprit <|> st.autoCallee?
+      { st with layoutIssues := st.layoutIssues.push why, culprit := st.culprit <|> cul }
   else if st.escape.isSome then st
   else { st with escape := some why, layoutEsc := true, culprit, changed := true }
 
@@ -2536,9 +2543,10 @@ private def store (st : EscAbs) (b : Nat) (localOff? : Option Int) (paramOff? : 
 
 /-- An access at statically unknown offsets through a pointer with provenance `b`: fails if it may
     point into the frame, otherwise every source of `b` is accessed at unknown offsets. -/
-private def accessUnknown (st : EscAbs) (b : Nat) (why : String) (culprit : Option Name := none) :
-    EscAbs := Id.run do
-  if st.hasFrame b then return st.failLayout why (culprit := culprit)
+private def accessUnknown (st : EscAbs) (b : Nat) (why : String) (culprit : Option Name := none)
+    (direct : Bool := false) : EscAbs := Id.run do
+  if st.hasFrame b || direct then
+    return st.failLayout why (culprit := culprit) (direct := direct)
   let mut st := st
   for i in [0:st.srcs.size] do
     if b &&& (1 <<< i) != 0 then st := st.recordAcc i none
@@ -2555,21 +2563,22 @@ private def accessUnknown (st : EscAbs) (b : Nat) (why : String) (culprit : Opti
     caller checks it against the buffer it passes); any other pointer is accessed at unknown
     offsets. -/
 private def access (st : EscAbs) (b : Nat) (fact? : Option IvFact) (allocExt : Std.HashMap VReg Nat)
-    (off : Int) (n? : Option Nat) (why : String) : EscAbs :=
+    (off : Int) (n? : Option Nat) (why : String) (direct : Bool := false) : EscAbs :=
   match fact? with
   | some (.ptr (.alloc a) lo hi) =>
     match allocExt.get? a, n? with
     | some sz, some n =>
       if 0 ≤ lo + off && hi + off + n ≤ sz then st
       else st.failLayout s!"{why} ({n} bytes at offsets [{lo + off}, {hi + off + n}) of a {sz}-byte buffer)" true
-    | some sz, none => st.failLayout s!"{why} (an unbounded byte count from a {sz}-byte buffer)"
-    | none, _ => st.failLayout why
+    | some sz, none => st.failLayout s!"{why} (an unbounded byte count from a {sz}-byte buffer)" true
+    | none, _ => st.failLayout why (direct := direct)
   | some (.ptr (.param k) lo hi) =>
     if k < st.nVals then
       let (st, pb) := st.bitOf (.param k)
       st.recordAcc (Nat.log2 pb) (n?.map fun n => (lo + off, hi + off + n))
-    else st.accessUnknown b why
+    else st.accessUnknown b why (direct := direct)
   | _ => st.accessUnknown b s!"{why} (the pointer is not one stackAlloc buffer plus a compiler-boundable offset)"
+      (direct := direct)
 
 end EscAbs
 
@@ -2804,6 +2813,73 @@ private def uninitZeroWords (f : Func) (valRegs : Array VReg) (st : EscAbs) (fac
       for (l, h) in bitRanges ps[k]! 0 do mw := mw.push (k, l, h)
   return { zeroWords := words, deepReads := deep, reads := rd, mustWrites := mw }
 
+/-- VRegs directly derived from `stackAlloc` buffers in `f` via register ops, block params,
+    and helper return values (without memory loads or `localAny`/`viaParam` aliasing). -/
+private def computeDirectFrame (f : Func) (allocExt : Std.HashMap VReg Nat)
+    (summaries : Std.HashMap String EscSummary) (soff : Std.HashMap VReg Int)
+    (retLoadCall : Std.HashMap VReg VReg) : Std.HashSet VReg := Id.run do
+  let blkParams : Std.HashMap BlockId (Array VReg) :=
+    f.blocks.foldl (fun m b => m.insert b.id b.params) {}
+  let mut df : Std.HashSet VReg := {}
+  let mut callRetDf : Std.HashSet VReg := {}
+  let mut changed := true
+  let mut pass := 0
+  while changed && pass < 1000 do
+    changed := false
+    pass := pass + 1
+    for blk in f.blocks do
+      let mut lastDfStore : Std.HashMap Int VReg := {}
+      for s in blk.stmts do
+        let addDf (v : VReg) (df : Std.HashSet VReg) (ch : Bool) : Std.HashSet VReg × Bool :=
+          if df.contains v then (df, ch) else (df.insert v, true)
+        match s with
+        | .stackAddr d _ =>
+          if allocExt.contains d then
+            let (df', ch') := addDf d df changed; df := df'; changed := ch'
+        | .mov d src | .neg64 d src | .binImm _ d src _ =>
+          if df.contains src then
+            let (df', ch') := addDf d df changed; df := df'; changed := ch'
+        | .binOp _ d a b =>
+          if df.contains a || df.contains b then
+            let (df', ch') := addDf d df changed; df := df'; changed := ch'
+        | .loadStack _ d _ =>
+          if let some r := retLoadCall.get? d then
+            if callRetDf.contains r then
+              let (df', ch') := addDf d df changed; df := df'; changed := ch'
+        | .storeStack .b8 off v => lastDfStore := lastDfStore.insert off.toInt v
+        | .call (some d) lbl args =>
+          let hasDfArg : Bool := match summaries.get? lbl with
+            | none => args.any (df.contains ·)
+            | some sm =>
+              if !sm.final then args.any (df.contains ·)
+              else
+                let directCnt := if sm.usesPack then min sm.numVals 4 else sm.numVals
+                let packBase? := if sm.usesPack then soff.get? (args.getD 4 0) else none
+                let argDf (k : Nat) : Bool :=
+                  if k < directCnt then df.contains (args.getD k 0)
+                  else match packBase? with
+                    | some pb => (lastDfStore.get? (pb + ((k - 4) * 8 : Int))).any (df.contains ·)
+                    | none => false
+                (List.range sm.srcs.size).any fun i =>
+                  if sm.toRet &&& (1 <<< i) != 0 then
+                    match sm.srcs[i]? with
+                    | some (.param k) => argDf k
+                    | _ => false
+                  else false
+          if hasDfArg then
+            let isFallible := (summaries.get? lbl).map (·.fallible) |>.getD false
+            if isFallible then
+              if !callRetDf.contains d then callRetDf := callRetDf.insert d; changed := true
+            else
+              let (df', ch') := addDf d df changed; df := df'; changed := ch'
+        | _ => pure ()
+      for (tgt, args) in termEdges blk.term do
+        if let some ps := blkParams.get? tgt then
+          for i in [0:min ps.size args.size] do
+            if df.contains args[i]! && !df.contains ps[i]! then
+              df := df.insert ps[i]!; changed := true
+  return df
+
 /-- Run the stack-escape analysis on lowered helper `f` with flat value parameters `valRegs`
     (pack-loaded ones included), optional pack pointer `packReg?`, optional fallible result
     slot `outPtr?`, and the byte size of every `stackAddr`-defined buffer (`allocExt`), together
@@ -2816,7 +2892,17 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
   let (soff, poff, cst) := escOffsets f valRegs
   let nVals := valRegs.size
   let frameSize : Int := (((f.stackAllocBytes + 7) / 8) * 8 : Nat)
-  let mut st : EscAbs := { nVals, viaParam := Array.replicate nVals 0, frameSize, layoutOnly }
+  let hasCalls := f.blocks.any fun blk => blk.stmts.any fun s => s matches .call ..
+  let autoCallee? : Option Name := Id.run do
+    for blk in f.blocks do
+      for s in blk.stmts do
+        if let .call _ lbl _ := s then
+          if let some sm := summaries.get? lbl then
+            if sm.autoOutlined && !sm.decl.isAnonymous then
+              return some sm.decl
+    return none
+  let mut st : EscAbs :=
+    { hasCalls, autoCallee?, nVals, viaParam := Array.replicate nVals 0, frameSize, layoutOnly }
   let whyAcc := "accesses memory through a stackAlloc-derived pointer at an offset not provably " ++
     "inside its stackAlloc buffer"
   for k in [0:nVals] do
@@ -2846,6 +2932,7 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
       | none => m
     | _, _ => m
   let facts := escPtrFacts f valRegs allocExt summaries retLoadCall
+  let directFrame := computeDirectFrame f allocExt summaries soff retLoadCall
   -- Result sources of each fallible call, keyed by the call's (unique) result register.
   let mut callRet : Std.HashMap VReg Nat := {}
   let mut iter := 0
@@ -2870,7 +2957,8 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
           st := st'.join d b
         | .load sz d base off =>
           if !isPackSeed base d then
-            st := st.access (st.mask base) (facts.get? base) allocExt off.toInt (some (memSizeBytes' sz)) whyAcc
+            st := st.access (st.mask base) (facts.get? base) allocExt off.toInt
+              (some (memSizeBytes' sz)) whyAcc (direct := directFrame.contains base)
             let (st', m) := st.load (st.mask base) ((soff.get? base).map (· + off.toInt))
               (pOffOf base off.toInt) (some (memSizeBytes' sz))
             st := st'.join d m
@@ -2884,6 +2972,9 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
               | none => 0
             st := st.join d m
         | .storeStack sz off v =>
+          if st.hasFrame (st.mask v) || directFrame.contains v then
+            st := st.access (st.mask v) (facts.get? v) allocExt 0 (some 1) whyAcc
+              (direct := directFrame.contains v)
           if sz == .b8 then lastStackStore := lastStackStore.insert off.toInt v
           match escWordRange off.toInt (memSizeBytes' sz) with
           | some ws =>
@@ -2901,12 +2992,17 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
               st := st.fail "returns a stackAlloc-derived pointer through its fallible result slot"
             if st.retMask ||| m != st.retMask then st := { st with retMask := st.retMask ||| m, changed := true }
           else
+            if st.hasFrame (st.mask v) || directFrame.contains v then
+              st := st.access (st.mask v) (facts.get? v) allocExt 0 (some 1) whyAcc
+                (direct := directFrame.contains v)
             st := st.store (st.mask base) ((soff.get? base).map (· + off.toInt)) (pOffOf base off.toInt)
               (some (memSizeBytes' sz)) (st.mask v)
               "stores a stackAlloc-derived pointer into memory outside its own frame"
-            st := st.access (st.mask base) (facts.get? base) allocExt off.toInt (some (memSizeBytes' sz)) whyAcc
+            st := st.access (st.mask base) (facts.get? base) allocExt off.toInt
+              (some (memSizeBytes' sz)) whyAcc (direct := directFrame.contains base)
         | .storeImm sz base off _ =>
-          st := st.access (st.mask base) (facts.get? base) allocExt off.toInt (some (memSizeBytes' sz)) whyAcc
+          st := st.access (st.mask base) (facts.get? base) allocExt off.toInt
+            (some (memSizeBytes' sz)) whyAcc (direct := directFrame.contains base)
         | .syscall _ sym args =>
           let a (i : Nat) : VReg := args.getD i 0
           -- Frame-access check of every directly passed buffer (`(arg, byte length?)`).
@@ -2921,7 +3017,8 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
             st := st.access (st.mask (a i)) (facts.get? (a i)) allocExt 0 n?
               (s!"passes a stackAlloc-derived pointer to `{sym}` (argument {i}) with a byte range not " ++
                 "provably inside its stackAlloc buffer")
-          if sym == "sol_memcpy_" then
+              (direct := directFrame.contains (a i))
+          if sym == "sol_memcpy_" || sym == "sol_memmove_" then
             let len? := constLen (a 2)
             let (st', content) := st.load (st.mask (a 1)) (soff.get? (a 1)) (pOffOf (a 1) 0)
               (len?.bind fun n => if n ≤ 8 then some n else none)
@@ -2974,6 +3071,7 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
             st := st.store 0 none none none all
               s!"passes a stackAlloc-derived pointer to unknown helper `{lbl}`"
             st := st.accessUnknown all s!"passes a stackAlloc-derived pointer to unknown helper `{lbl}`"
+              (direct := args.any (directFrame.contains ·))
             if let some d := d? then st := st.join d all
           | some sm =>
             let directCnt := if sm.usesPack then min sm.numVals 4 else sm.numVals
@@ -2995,6 +3093,11 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
               else match packBase? with
                 | some pb => (lastStackStore.get? (pb + ((k - 4) * 8 : Int))).bind facts.get?
                 | none => none
+            let isDirectArg (k : Nat) : Bool :=
+              if k < directCnt then directFrame.contains (args.getD k 0)
+              else match packBase? with
+                | some pb => (lastStackStore.get? (pb + ((k - 4) * 8 : Int))).any (directFrame.contains ·)
+                | none => false
             -- Byte range the callee accesses behind value parameter `k` (final summaries only).
             let accOf (k : Nat) : Option (Int × Int) := Id.run do
               if !sm.final then return none
@@ -3082,22 +3185,22 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
                         st := st.failLayout
                           s!"{whyCall} (argument {k}: offsets [{lo + rlo}, {hi + rhi}) of a {sz}-byte buffer)"
                           true cul
-                    | none => st := st.failLayout whyCall (culprit := cul)
+                    | none => st := st.failLayout whyCall (culprit := cul) (direct := isDirectArg k)
                   | some (.ptr (.param j) lo hi) =>
                     if j < nVals then
                       let (st', pb) := st.bitOf (.param j)
                       st := st'.recordAcc (Nat.log2 pb) (some (lo + rlo, hi + rhi))
-                    else st := st.accessUnknown (valMask.getD k 0) whyCall cul
+                    else st := st.accessUnknown (valMask.getD k 0) whyCall cul (direct := isDirectArg k)
                   | _ =>
                     let why := s!"{whyCall} (argument {k} is not one stackAlloc buffer plus a bounded offset)"
-                    st := st.accessUnknown (valMask.getD k 0) why cul
+                    st := st.accessUnknown (valMask.getD k 0) why cul (direct := isDirectArg k)
                 | some (.param k), none =>
                   let why := s!"{whyCall} (it accesses argument {k} at offsets it cannot bound)"
                   match argFact k with
                   | some (.ptr (.alloc _) _ _) =>
                     -- Provably one of OUR buffers, accessed at unbounded offsets: definite.
                     st := st.failLayout why true cul
-                  | _ => st := st.accessUnknown (valMask.getD k 0) why cul
+                  | _ => st := st.accessUnknown (valMask.getD k 0) why cul (direct := isDirectArg k)
                 | src?, _ =>
                   let what := match src? with
                     | some (.slot k o) => s!"the pointer it loads from argument {k} at offset {o}"
@@ -3107,9 +3210,17 @@ private def stackEscapeAnalysis (f : Func) (valRegs : Array VReg) (packReg? : Op
                   let why := s!"{whyCall} (through {what})"
                   st := st.accessUnknown (srcMap.getD x 0) why cul
             else
-              st := st.accessUnknown worst whyCall cul
+              st := st.accessUnknown worst whyCall cul (direct := args.any (directFrame.contains ·))
             if sm.final then
               for (x, off?, m) in sm.toMem do
+                for i in [0:sm.srcs.size] do
+                  if m &&& (1 <<< i) != 0 then
+                    if let .param k := sm.srcs[i]! then
+                      if k < directCnt then
+                        let ak := args.getD k 0
+                        if st.hasFrame (st.mask ak) || directFrame.contains ak then
+                          st := st.access (st.mask ak) (facts.get? ak) allocExt 0 (some 1) whyAcc
+                            (direct := directFrame.contains ak)
                 let mm := mapSrc m
                 let baseM := srcMap.getD x 0
                 -- Exact offsets are only recorded for stores through a value parameter itself.
@@ -3803,8 +3914,8 @@ partial def lowerCode
                         let idx := curSt.nextHelperId
                         let lbl := s!"fn_{idx}_"
                         let shape : EscSummary :=
-                          { name := declName.toString, decl := declName, numVals := numValArgs, usesPack,
-                            fallible := isFallibleSvm,
+                          { name := declName.toString, decl := declName, autoOutlined := !forcedOutline,
+                            numVals := numValArgs, usesPack, fallible := isFallibleSvm,
                             retPackOff := if usesPack && isFallibleSvm then retPackOff.toInt else 0 }
                         -- Register the label (so recursive calls emit `call`) together with a
                         -- NON-final worst-case summary for calls made while the body is lowered.
@@ -4515,20 +4626,28 @@ def lowerEntrypoint (env : Environment) (entryName : Name) : Except String Progr
     -- helpers (Grok R52 `Cx65`); the stack-escape checks do not apply to the bottom frame.
     let (esc?, _, _) := stackEscapeAnalysis fn irParams none none st.outlinedSummaries
       { numVals := irParams.size, usesPack := false, fallible := false } st.allocExt (layoutOnly := true)
-    -- No inline retry here: inlining the callee would turn its violation into an entry-frame access
-    -- at an unbounded offset, which entry mode cannot reject.
-    if let some (why, _, _) := esc? then
-      throw (s!"entrypoint '{entryName}' {why}; SolanaM and sBPF lay the stack out differently " ++
+    -- Inline retry when an auto-outlined callee triggers a direct-access conflict (`hasCalls`),
+    -- while definite violations (`culprit = none`) fail closed without inlining.
+    if let some (why, _, culprit?) := esc? then
+      let msg := s!"entrypoint '{entryName}' {why}; SolanaM and sBPF lay the stack out differently " ++
         "(outlined call frames, compiler slots, slots shared by exclusive branches), so such an access " ++
         "may hit a different stack slot (keep stack accesses at compiler-boundable offsets inside their " ++
-        "stackAlloc buffer)")
+        "stackAlloc buffer)"
+      match culprit? with
+      | some c =>
+        if Lean.Compiler.hasNoInlineAttribute env c ||
+            Lean.Compiler.hasNoInlineAttribute env (stripRedArg c).1 then
+          throw msg
+        else
+          throw s!"{msg}\n{inlineRetryTag}{c}]"
+      | none => throw msg
     return fn
 
   let (counts, _) := countCodeCalls env body {} {} 16
   -- Inline retry: a `@[noinline]` helper whose frame-access check fails only because of an
   -- auto-outlined callee's summary is re-lowered with that callee inlined (bounded attempts).
   let mut rejected : Std.HashSet Name := {}
-  for _ in [0:16] do
+  for _ in [0:64] do
     let initState : LowerState := { env, callCounts := counts, outlineRejected := rejected }
     match action.run initState with
     | .ok (fn, finalSt) =>

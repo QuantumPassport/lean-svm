@@ -27,7 +27,11 @@
      `probeBranchLayout`, `probeAcrossCall`); bounded-reach escape `probeReachLeak` (vs
      `ctrlReachSafe`) and inline retry under a caller guard (`ctrlGuardedFill`). (H) Uninitialized
      reads of a reused outlined frame see `SolanaM`'s fresh zeros (`probeReadUninit`,
-     `probeUninitViaCallee`, `probeUninitBelow`, `probeUninitMemcpy`, `probeUninitHash`).
+     `probeUninitViaCallee`, `probeUninitBelow`, `probeUninitMemcpy`, `probeUninitHash`). (I, Grok
+     R63) Descriptor slice pointers stored into frame buffers must stay inside their `stackAlloc`
+     buffer (`probeDescHash`), entry `memcpy`/`memmove` checks full length (`probeFarHi`), and
+     entry dynamic-offset `stackAlloc` accesses force auto-outlined callees inline or reject
+     `@[noinline]` callees (`probeDeadRead`, `probeDeadStore`, `ctrlDeadReadAutoInline`).
   3. [LOW-MEDIUM] Silent deletion of `.err` recovery branches on trapping hardware syscalls
      (`probeSysShaCatch`, `probeSysGetClockCatch`, `probeSysMemcpyCatch`, `probeHelperCatch`,
      `probeArgCatch`), also behind an identity `SvmStep` wrapper (Grok R45 F2: `probeLaunder`,
@@ -35,9 +39,9 @@
      (`probeOkPayloadBox`, `probeOkPayloadNested`).
   4. [MEDIUM] Statement hygiene v4 sees `False`/`True` through plain definitions (Grok R45 F3:
      `HygProbe.hiddenFalseAnte`, `HygProbe.hiddenProofEx`, `HygProbe.hiddenTrue`); v5 also sees
-     compound and `@[irreducible]` stand-ins and `δ`-tautologies (Grok R52 F2-F4:
+     compound and `@[irreducible]` stand-ins and `δ`-tautologies (Grok R52 F2-F4 & R63:
      `HygProbe.notTrueAnte`, `andFalseAnte`, `piFalseAnte`, `badEqAnte`, `truOrConcl`, `idPtoP`,
-     `pToIdP`, `iffRefl`, `irrAnte`, `nestedFal`).
+     `pToIdP`, `iffRefl`, `idIff`, `iffId`, `irrAnte`, `nestedFal`).
 
   Positive controls check that legitimate patterns still compile with exact semantics:
   tail-recursive loops calling non-recursive helpers, `@[noinline]` helpers building
@@ -806,6 +810,90 @@ def ctrlAccountIdx (input : Ptr) : SolanaM Unit := do
   let v ← accountIdx input (n &&& 1)
   if v == 77 then SolanaM.fail 9 else pure ()
 
+/-! ### 2I. Descriptor slice bounds, entry syscall length, & entry dynamic offset + calls (Grok R63) -/
+
+/-- Outlined `sol_sha256` whose descriptor slice entry points outside its `stackAlloc` (`x - k`). -/
+@[noinline] def hashCrossDyn (k : UInt64) : SolanaM UInt64 := do
+  let x ← stackAlloc 8
+  storeU64 x 0 1
+  let desc ← stackAlloc 16
+  storeU64 desc 0 (x - k)
+  storeU64 desc 8 8
+  let out ← stackAlloc 32
+  let _ ← sha256 desc 1 out
+  loadU64 out 0
+
+def probeDescHash (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0x1111222233334444
+  let h ← hashCrossDyn k
+  SolanaM.fail h
+
+@[noinline] def touchWord : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 0 42
+
+/-- Entrypoint dynamic load on its own `stackAlloc` while an outlined call runs: rejected. -/
+def probeDeadRead (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let a ← stackAlloc 8
+  storeU64 a 0 99
+  touchWord
+  let b ← stackAlloc 8
+  storeU64 b 0 0
+  let v ← loadU64 (b + k) 0
+  if v == 99 then SolanaM.fail 77 else pure ()
+
+/-- Entrypoint dynamic store on its own `stackAlloc` while an outlined call runs: rejected. -/
+def probeDeadStore (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let a ← stackAlloc 8
+  storeU64 a 0 7
+  touchWord
+  let b ← stackAlloc 8
+  storeU64 b 0 0
+  storeU64 (b + k) 0 99
+  let v ← loadU64 a 0
+  if v == 99 then SolanaM.fail 77 else pure ()
+
+/-- Entrypoint `memcpy` with unbounded length on a `stackAlloc` buffer: rejected. -/
+def probeFarHi (input : Ptr) : SolanaM Unit := do
+  let n ← loadU64 input 0
+  let a ← stackAlloc 8
+  storeU64 a 0 99
+  touchWord
+  let buf ← stackAlloc 8
+  storeU64 buf 0 0
+  let dst : UInt64 := 0x400000000
+  memcpy dst buf n
+  let v ← loadU64 dst 8
+  if v == 99 then SolanaM.fail 77 else pure ()
+
+/-- Auto-outlined helper alongside an entry dynamic-offset `stackAlloc` read: forced inline. -/
+def touchAutoDead (c : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 0 c
+  log64 c 0 0 0 0
+  let t1 := c + 1
+  let t2 := t1 * 3
+  let t3 := t2 ^^^ 7
+  if t3 == 999999 then SolanaM.fail 5 else pure ()
+
+def ctrlDeadReadAutoInline (input : Ptr) : SolanaM Unit := do
+  let m ← loadU64 input 0
+  let a ← stackAlloc 8
+  storeU64 a 0 99
+  touchAutoDead 1
+  touchAutoDead 2
+  let b ← stackAlloc 8
+  storeU64 b 0 0
+  let tmp ← stackAlloc 8
+  storeU64 tmp 0 (if m == 1 then 24 else 0)
+  let off ← loadU64 tmp 0
+  let v ← loadU64 (b + off) 0
+  if v == 99 then SolanaM.fail 77 else pure ()
+
 /-! ### Positive controls -/
 
 /-- Non-recursive helper inlined in NON-tail position inside a tail-recursive loop. -/
@@ -963,6 +1051,8 @@ theorem truOrConcl (n : Nat) (_h : n = 0) : TruOr := Or.inl trivial
 theorem idPtoP (p : Prop) : IdP p → p := fun h => h
 theorem pToIdP (p : Prop) : p → IdP p := fun h => h
 theorem iffRefl (p : Prop) : p ↔ p := Iff.rfl
+theorem idIff (p : Prop) : IdP p ↔ p := Iff.rfl
+theorem iffId (p : Prop) : p ↔ IdP p := Iff.rfl
 theorem irrAnte : FalIrr → (1 : Nat) = 2 := by
   intro h
   unfold FalIrr at h
@@ -1094,8 +1184,15 @@ run_cmd do
   for nm in [``probeCursorClobber, ``probeCursorReg, ``probeFrameClobber, ``probeFrameRead,
       ``probeScalarRelay, ``probeMemsetClobber, ``probeMemcpyRead, ``probeStaticAbove,
       ``probeUnboundedStackIdx, ``probeBranchLayout, ``probeAcrossCall, ``probeEntryBufPoke,
-      ``probeHelperBufPoke, ``probeReachLeak] do
+      ``probeHelperBufPoke, ``probeReachLeak, ``probeDescHash, ``probeDeadRead,
+      ``probeDeadStore, ``probeFarHi] do
     expectReject env nm "stackAlloc-derived pointer"
+  expectExact env ``ctrlDeadReadAutoInline ctrlDeadReadAutoInline
+  match compileEntrypointCertified env ``ctrlDeadReadAutoInline with
+  | .ok res =>
+    unless res.helperCount == 0 do
+      throwError "Grok R63 REGRESSION: `touchAutoDead` was not forced inline"
+  | .error e => throwError s!"Grok R63 REGRESSION: `ctrlDeadReadAutoInline`: {e}"
   -- Fresh-stack zeros: uninitialized reads in reused outlined frames are exact.
   expectExact env ``probeReadUninit probeReadUninit
   expectExact env ``probeUninitViaCallee probeUninitViaCallee
@@ -1154,6 +1251,7 @@ run_cmd liftTermElabM do
       ("andFalseLAnte", "is trivially false"), ("andFalseRAnte", "is trivially false"),
       ("piFalseAnte", "is trivially false"), ("badEqAnte", "is trivially false"),
       ("truOrConcl", "is trivially true"), ("idPtoP", "`P → P`"), ("pToIdP", "`P → P`"),
+      ("idIff", "is trivially true"), ("iffId", "is trivially true"),
       ("iffRefl", "is trivially true"), ("irrAnte", "`False` antecedent")] do
     unless (msg.splitOn "\n").any (fun l => mentions l s!"HygProbe.{thm}: " && mentions l why) do
       throwError s!"Grok R45 F3 REGRESSION: Hygiene did not flag `HygProbe.{thm}` ({why}):\n{msg}"

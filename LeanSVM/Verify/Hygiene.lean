@@ -137,6 +137,8 @@ private partial def propTruth (e : Expr) (closedEq : Bool) (fuel : Nat := 8) : M
     return if tp == some false && tq == some false then some false else none
   | .app (.app (.const ``Iff _) p) q =>
     if p.consumeMData == q.consumeMData then return some true
+    let lhs ← whnfProp p
+    if lhs.isFVar && lhs == (← whnfProp q) then return some true
     match ← propTruth p closedEq (fuel - 1), ← propTruth q closedEq (fuel - 1) with
     | some a, some b => return some (a == b)
     | _, _ => return none
