@@ -57,3 +57,4 @@ import LeanSVM.Verify.AccountFrameAuto
 import LeanSVM.Verify.TxCommitAuto
 import LeanSVM.Verify.SharePoolMath
 import LeanSVM.Verify.HandlerStepAuto
+import LeanSVM.Verify.TypedArrayAuto
