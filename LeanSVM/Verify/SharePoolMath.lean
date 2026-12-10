@@ -3,6 +3,7 @@
   Generic Virtual-Offset ERC-4626 Share-Pool Conservation, Directed-Rounding,
   Donation-Lock, Interleaved-External-Step Cash-Floor, and Delayed-Exit Receipt Theory:
     1. Pure `Nat` virtual-offset ERC-4626 pricing (`PoolConfig` with `vShares`, `vAssets`):
+       `PoolConfig.SafeOffset` (`0 < vShares`, `0 < vAssets`, `vAssets ≤ vShares`),
        `mintShares` (floor), `redeemAssets` (floor), `burnSharesForAssets` (ceil),
        `assetsForMintCeil` (ceil), complete roundtrip anti-extraction, ratio non-dilution,
        Galois equivalence, and first-depositor donation/inflation bounds.
@@ -13,10 +14,12 @@
        step relation `Ext`), proving `trace_ratio_monotone`, `trace_ratio_floor_preserved`,
        `late_depositor_cash_floor` (exact general + loss-bounded cash recovery floors),
        `pool_solvent_invariant`, and exact `PoolLedgerTrace` asset conservation.
-    4. Generic delayed-exit & cooldown receipt theory (`ExitReceipt`): `onDeposit`,
-       `onRequestExit`, `onCancelExit`, `onExecuteExit`, `no_same_slot_sandwich`,
-       `reward_window_capped`, `exit_burn_le_pending`, `receipt_inv_preserved`, and
-       `cappedExitPayout` upside-cap / downside-loss-absorption theorems.
+    4. Generic delayed-exit & cooldown receipt theory (`ExitReceipt` with
+       `exitCapRemaining`): `onDeposit` (guarded against zero / pending exits),
+       `onRequestExit`, `onCancelExit`, `onExecuteExit`, `onExecuteExitCapped`,
+       `no_same_slot_sandwich`, `reward_window_capped`, `trace_reward_window_capped`,
+       `cumulative_partial_exits_le_cap`, `cappedExitPayout_loss_absorbed`, and checked
+       `UInt64` cooldown gates (`cooldownUnlockSlot64`, `requireCooldownElapsed64`).
 
   Strictly pure Lean 4 kernel proofs (`[propext, Classical.choice, Quot.sound]` only):
   zero `sorry`, zero `bv_decide`, zero `native_decide`, zero heartbeat bumps, zero warnings.
@@ -61,26 +64,46 @@ def unoffset : PoolConfig := ⟨0, 0⟩
 def pos (cfg : PoolConfig) : Prop :=
   0 < cfg.vShares ∧ 0 < cfg.vAssets
 
+/-- Safe virtual-offset predicate preventing cash-positive share-inflation profit:
+    both virtual offsets are strictly positive and `vAssets ≤ vShares`.
+    `PoolConfig.standard` (`⟨1, 1⟩`) satisfies `SafeOffset`.
+    WARNING: never configure `vAssets > vShares` — otherwise an attacker who seeds and
+    donates can extract up to `vAssets - 1` net real assets from a zero-share victim. -/
+def SafeOffset (cfg : PoolConfig) : Prop :=
+  0 < cfg.vShares ∧ 0 < cfg.vAssets ∧ cfg.vAssets ≤ cfg.vShares
+
+theorem safeOffset_standard : standard.SafeOffset :=
+  ⟨Nat.zero_lt_one, Nat.zero_lt_one, Nat.le_refl 1⟩
+
+theorem SafeOffset.pos {cfg : PoolConfig} (h : cfg.SafeOffset) : cfg.pos :=
+  ⟨h.1, h.2.1⟩
+
+theorem SafeOffset.le {cfg : PoolConfig} (h : cfg.SafeOffset) : cfg.vAssets ≤ cfg.vShares :=
+  h.2.2
+
 end PoolConfig
 
 /-- Floored shares minted on depositing `assets` into `(totalShares, totalAssets)`:
-    `⌊assets * (totalShares + vShares) / (totalAssets + vAssets)⌋`. -/
+    `⌊assets * (totalShares + vShares) / (totalAssets + vAssets)⌋` (totalized to `0` at
+    zero denominator in `Nat`; `mintShares64` requires `0 < totalAssets + vAssets`). -/
 def mintShares (cfg : PoolConfig) (assets totalShares totalAssets : Nat) : Nat :=
   assets * (totalShares + cfg.vShares) / (totalAssets + cfg.vAssets)
 
 /-- Floored assets redeemed when burning `shares` from `(totalShares, totalAssets)`:
-    `⌊shares * (totalAssets + vAssets) / (totalShares + vShares)⌋`. -/
+    `⌊shares * (totalAssets + vAssets) / (totalShares + vShares)⌋` (totalized to `0` at
+    zero denominator in `Nat`; `redeemAssets64` requires `0 < totalShares + vShares`). -/
 def redeemAssets (cfg : PoolConfig) (shares totalShares totalAssets : Nat) : Nat :=
   shares * (totalAssets + cfg.vAssets) / (totalShares + cfg.vShares)
 
 /-- Ceiled shares burned to withdraw `assets` from `(totalShares, totalAssets)`:
-    `⌈assets * (totalShares + vShares) / (totalAssets + vAssets)⌉`. -/
+    `⌈assets * (totalShares + vShares) / (totalAssets + vAssets)⌉` (totalized to `0` at
+    zero denominator in `Nat`; `burnSharesForAssets64` requires `0 < totalAssets + vAssets`). -/
 def burnSharesForAssets (cfg : PoolConfig) (assets totalShares totalAssets : Nat) : Nat :=
   (assets * (totalShares + cfg.vShares) + (totalAssets + cfg.vAssets) - 1) /
     (totalAssets + cfg.vAssets)
 
-/-- Ceiled assets required to mint exact `shares` in `(totalShares, totalAssets)`:
-    `⌈shares * (totalAssets + vAssets) / (totalShares + vShares)⌉`. -/
+/-- Ceiled assets required to mint exact `shares` in `(totalShares, totalAssets)`
+    (totalized to `0` at zero denominator in `Nat`). -/
 def assetsForMintCeil (cfg : PoolConfig) (shares totalShares totalAssets : Nat) : Nat :=
   (shares * (totalAssets + cfg.vAssets) + (totalShares + cfg.vShares) - 1) /
     (totalShares + cfg.vShares)
@@ -432,14 +455,17 @@ theorem first_deposit_donation_bound (cfg : PoolConfig) (don a : Nat)
   rw [Nat.zero_add]
   exact (Nat.le_div_iff_mul_le (by omega)).mpr (by omega)
 
-/-- **Virtual-Offset Share-Inflation Defense (`virtual_offset_inflation_no_profit`)**:
+/-- **Virtual-Offset Share-Inflation Bound (`virtual_offset_inflation_no_profit`)**:
     For an attacker holding `attSh` shares after seeding `seed` and donating `don`, followed by
     a victim depositing `victim` (`vicSh := mintShares cfg victim attSh (seed + don)`):
     1. Attacker's redemption `attOut` satisfies `attOut ≤ seed + don + cfg.vAssets - 1`
-       (and when `cfg.vAssets = 1`, `attOut ≤ seed + don` — ZERO attacker profit!);
+       (and when `cfg.vAssets = 1`, `attOut ≤ seed + don` — zero attacker profit);
     2. Victim's loss against immediate exit is bounded by
        `(victim - vicOut) * (attSh + cfg.vShares + vicSh) ≤
-        (attSh + cfg.vShares + vicSh - 1) + (seed + don + cfg.vAssets - 1)`. -/
+        (attSh + cfg.vShares + vicSh - 1) + (seed + don + cfg.vAssets - 1)`.
+    WARNING: if `cfg.vAssets > cfg.vShares`, an attacker can profit up to `vAssets - 1`
+    real assets from a zero-share victim; prefer `cfg.SafeOffset`
+    (`safeOffset_inflation_no_profit`). -/
 theorem virtual_offset_inflation_no_profit (cfg : PoolConfig) (seed don victim attSh : Nat)
     (hVs : 0 < cfg.vShares) (hVa : 0 < cfg.vAssets) :
     let A₁ := seed + don
@@ -482,6 +508,152 @@ theorem virtual_offset_inflation_no_profit (cfg : PoolConfig) (seed don victim a
   rw [← hComm]
   exact hVic.2
 
+/-- **Safe-Offset Anti-Profit Under Virtual Backing (`safeOffset_backing_inflation_no_profit`)**:
+    Whenever `cfg.SafeOffset` (`0 < vShares`, `0 < vAssets`, `vAssets ≤ vShares`) and
+    pre-victim share backing satisfies `attSh * cfg.vAssets ≤ A₁ * cfg.vShares` (guaranteed
+    from genesis or any non-dilutive trace), no victim deposit `victim` lets the attacker
+    redeem more than `A₁` real assets (`attOut ≤ A₁`, zero net cash extraction). -/
+theorem safeOffset_backing_inflation_no_profit (cfg : PoolConfig) (attSh A₁ victim : Nat)
+    (hSafe : cfg.SafeOffset) (hBack : attSh * cfg.vAssets ≤ A₁ * cfg.vShares) :
+    let vicSh := mintShares cfg victim attSh A₁
+    let attOut := redeemAssets cfg attSh (attSh + vicSh) (A₁ + victim)
+    let vicOut := redeemAssets cfg vicSh (attSh + vicSh) (A₁ + victim)
+    attOut ≤ A₁ ∧
+    vicOut ≤ victim ∧
+    (victim - vicOut) * (attSh + cfg.vShares + vicSh) ≤
+      (attSh + cfg.vShares + vicSh - 1) + (A₁ + cfg.vAssets - 1) := by
+  intro vicSh attOut vicOut
+  rcases hSafe with ⟨hVs, hVa, hLe⟩
+  let S₁ := attSh + cfg.vShares
+  let D := A₁ + cfg.vAssets
+  have hDPos : 0 < D := by omega
+  have hS1Pos : 0 < S₁ := by omega
+  have hS2Pos : 0 < attSh + vicSh + cfg.vShares := by omega
+  have hDLe : attSh * D ≤ A₁ * S₁ := by
+    change attSh * (A₁ + cfg.vAssets) ≤ A₁ * (attSh + cfg.vShares)
+    rw [Nat.mul_add, Nat.mul_add, Nat.mul_comm A₁ attSh]
+    exact Nat.add_le_add_left hBack _
+  have hKeyVa : attSh * D * cfg.vAssets + (A₁ + 1) * cfg.vAssets ≤
+      (A₁ + 1) * S₁ * cfg.vAssets := by
+    have hVa1 : cfg.vAssets = (cfg.vAssets - 1) + 1 := by omega
+    have hSub : (attSh * cfg.vAssets) * (cfg.vAssets - 1) + A₁ * cfg.vAssets ≤
+        (A₁ * cfg.vShares) * (cfg.vAssets - 1) + A₁ * cfg.vShares :=
+      Nat.add_le_add (Nat.mul_le_mul_right _ hBack) (Nat.mul_le_mul_left A₁ hLe)
+    have hVsVa : cfg.vAssets ≤ cfg.vShares * cfg.vAssets :=
+      Nat.le_mul_of_pos_left cfg.vAssets hVs
+    have hL : attSh * D * cfg.vAssets + (A₁ + 1) * cfg.vAssets =
+        attSh * A₁ * cfg.vAssets + (attSh * cfg.vAssets) * (cfg.vAssets - 1) +
+          attSh * cfg.vAssets + A₁ * cfg.vAssets + cfg.vAssets := by
+      have hMul : (attSh * cfg.vAssets) * cfg.vAssets =
+          (attSh * cfg.vAssets) * (cfg.vAssets - 1) + attSh * cfg.vAssets := by
+        calc (attSh * cfg.vAssets) * cfg.vAssets
+            = (attSh * cfg.vAssets) * ((cfg.vAssets - 1) + 1) := by rw [← hVa1]
+          _ = (attSh * cfg.vAssets) * (cfg.vAssets - 1) + attSh * cfg.vAssets := by
+              rw [Nat.mul_add, Nat.mul_one]
+      have hExp : attSh * D * cfg.vAssets =
+          attSh * A₁ * cfg.vAssets + (attSh * cfg.vAssets) * cfg.vAssets := by
+        dsimp only [D]
+        rw [Nat.mul_add attSh A₁ cfg.vAssets, Nat.add_mul]
+      rw [hExp, hMul, Nat.add_mul A₁ 1 cfg.vAssets, Nat.one_mul]
+      omega
+    have hR : (A₁ + 1) * S₁ * cfg.vAssets =
+        attSh * A₁ * cfg.vAssets + (A₁ * cfg.vShares) * (cfg.vAssets - 1) +
+          attSh * cfg.vAssets + A₁ * cfg.vShares + cfg.vShares * cfg.vAssets := by
+      have hMul : A₁ * cfg.vShares * cfg.vAssets =
+          (A₁ * cfg.vShares) * (cfg.vAssets - 1) + A₁ * cfg.vShares := by
+        calc A₁ * cfg.vShares * cfg.vAssets
+            = (A₁ * cfg.vShares) * ((cfg.vAssets - 1) + 1) := by rw [← hVa1]
+          _ = (A₁ * cfg.vShares) * (cfg.vAssets - 1) + A₁ * cfg.vShares := by
+              rw [Nat.mul_add, Nat.mul_one]
+      have hProd : (A₁ + 1) * S₁ =
+          attSh * A₁ + A₁ * cfg.vShares + attSh + cfg.vShares := by
+        dsimp only [S₁]
+        rw [Nat.add_mul, Nat.one_mul, Nat.mul_add A₁ attSh cfg.vShares, Nat.mul_comm A₁ attSh]
+        omega
+      have hExp : (A₁ + 1) * S₁ * cfg.vAssets =
+          attSh * A₁ * cfg.vAssets + A₁ * cfg.vShares * cfg.vAssets +
+            attSh * cfg.vAssets + cfg.vShares * cfg.vAssets := by
+        rw [hProd, Nat.add_mul, Nat.add_mul, Nat.add_mul]
+      rw [hExp, hMul]
+      omega
+    omega
+  have hKey : attSh * D + (A₁ + 1) ≤ (A₁ + 1) * S₁ := by
+    have hFac : (attSh * D + (A₁ + 1)) * cfg.vAssets ≤ ((A₁ + 1) * S₁) * cfg.vAssets := by
+      rw [Nat.add_mul]; exact hKeyVa
+    exact Nat.le_of_mul_le_mul_right hFac hVa
+  have hVicSand := (mintShares_exact_sandwich cfg victim attSh A₁ hDPos).2
+  change victim * S₁ < (vicSh + 1) * D at hVicSand
+  have hStep3 : (A₁ + 1) * S₁ * victim + (A₁ + 1) ≤
+      (A₁ + 1) * vicSh * D + (A₁ + 1) * D := by
+    have h1 : victim * S₁ + 1 ≤ vicSh * D + D := by
+      rw [Nat.add_mul vicSh 1 D, Nat.one_mul] at hVicSand; omega
+    have h2 := Nat.mul_le_mul_left (A₁ + 1) h1
+    rw [Nat.mul_add (A₁ + 1) (victim * S₁) 1, Nat.mul_one,
+      Nat.mul_add (A₁ + 1) (vicSh * D) D] at h2
+    have hL : (A₁ + 1) * (victim * S₁) = (A₁ + 1) * S₁ * victim := by ac_rfl
+    have hR1 : (A₁ + 1) * (vicSh * D) = (A₁ + 1) * vicSh * D := by ac_rfl
+    rw [hL, hR1] at h2
+    exact h2
+  have hStep1 : attSh * D * D + (A₁ + 1) * D ≤ (A₁ + 1) * S₁ * D := by
+    have h1 := Nat.mul_le_mul_right D hKey
+    rw [Nat.add_mul] at h1
+    exact h1
+  have hStep2 : attSh * D * victim ≤ (A₁ + 1) * S₁ * victim := by
+    have hDLe1 : attSh * D ≤ (A₁ + 1) * S₁ := by
+      have hA1S1 : A₁ * S₁ ≤ (A₁ + 1) * S₁ := Nat.mul_le_mul_right S₁ (Nat.le_succ A₁)
+      exact Nat.le_trans hDLe hA1S1
+    exact Nat.mul_le_mul_right victim hDLe1
+  have hCombined : attSh * (D + victim) * D + (A₁ + 1) * D + (A₁ + 1) ≤
+      (A₁ + 1) * (S₁ + vicSh) * D + (A₁ + 1) * D := by
+    have hL : attSh * (D + victim) * D = attSh * D * D + attSh * D * victim := by
+      rw [Nat.mul_add attSh D victim, Nat.add_mul, Nat.mul_right_comm attSh victim D]
+    have hR : (A₁ + 1) * (S₁ + vicSh) * D = (A₁ + 1) * S₁ * D + (A₁ + 1) * vicSh * D := by
+      rw [Nat.mul_add (A₁ + 1) S₁ vicSh, Nat.add_mul]
+    omega
+  have hLtD : attSh * (D + victim) * D < (A₁ + 1) * (S₁ + vicSh) * D := by omega
+  have hLt : attSh * (D + victim) < (A₁ + 1) * (S₁ + vicSh) :=
+    Nat.lt_of_mul_lt_mul_right hLtD
+  have hAttLe : attOut ≤ A₁ := by
+    unfold attOut redeemAssets
+    apply Nat.le_of_lt_succ
+    apply (Nat.div_lt_iff_lt_mul hS2Pos).mpr
+    have hDV : A₁ + victim + cfg.vAssets = D + victim := by dsimp only [D]; omega
+    have hSV : attSh + vicSh + cfg.vShares = S₁ + vicSh := by dsimp only [S₁]; omega
+    rw [hDV, hSV]
+    exact hLt
+  have hVic := roundtrip_loss_bound cfg victim attSh A₁ hS1Pos hDPos
+  dsimp only at hVic
+  have hVicOut : vicOut = redeemAssets cfg vicSh (attSh + vicSh) (A₁ + victim) := rfl
+  have hComm : attSh + vicSh + cfg.vShares = attSh + cfg.vShares + vicSh := by omega
+  refine ⟨hAttLe, hVicOut ▸ hVic.1, ?_⟩
+  rw [← hComm]
+  exact hVic.2
+
+/-- **Unconditional Safe-Offset Share-Inflation Defense (`safeOffset_inflation_no_profit`)**:
+    When `cfg.SafeOffset` (`0 < vShares`, `0 < vAssets`, `vAssets ≤ vShares` — satisfied by
+    `PoolConfig.standard`), an attacker who seeds `seed` at genesis (`attSh := mintShares cfg seed 0 0`),
+    donates `don`, and waits for any `victim` deposit ALWAYS recovers `attOut ≤ seed + don`
+    (zero net cash profit unconditionally over all `seed`, `don`, `victim`). -/
+theorem safeOffset_inflation_no_profit (cfg : PoolConfig) (seed don victim : Nat)
+    (hSafe : cfg.SafeOffset) :
+    let attSh := mintShares cfg seed 0 0
+    let A₁ := seed + don
+    let vicSh := mintShares cfg victim attSh A₁
+    let attOut := redeemAssets cfg attSh (attSh + vicSh) (A₁ + victim)
+    let vicOut := redeemAssets cfg vicSh (attSh + vicSh) (A₁ + victim)
+    attOut ≤ A₁ ∧
+    vicOut ≤ victim ∧
+    (victim - vicOut) * (attSh + cfg.vShares + vicSh) ≤
+      (attSh + cfg.vShares + vicSh - 1) + (A₁ + cfg.vAssets - 1) := by
+  intro attSh A₁
+  have hMul : attSh * cfg.vAssets ≤ seed * cfg.vShares := by
+    simpa [attSh] using mintShares_mul_le cfg seed 0 0
+  have hBack : attSh * cfg.vAssets ≤ A₁ * cfg.vShares := by
+    have hSeed : seed * cfg.vShares ≤ A₁ * cfg.vShares :=
+      Nat.mul_le_mul_right _ (Nat.le_add_right seed don)
+    exact Nat.le_trans hMul hSeed
+  exact safeOffset_backing_inflation_no_profit cfg attSh A₁ victim hSafe hBack
+
 /-- **First-Deposit Dead-Shares Lock (`first_deposit_dead_shares_lock`)**:
     Locking `deadSh` dead shares on first deposit (`deadSh < a`, `newTot = don + a`,
     `mint = a - deadSh`) binds `redemptionOf mint newTot (don + a) = mint ≤ a` and
@@ -495,10 +667,12 @@ theorem first_deposit_dead_shares_lock (don a deadSh : Nat) (hAmt : deadSh < a) 
   have h := SharePool.first_deposit_locks_donation_redemption don a deadSh hAmt
   exact ⟨h.2.1, by omega, h.2.2⟩
 
-/-- **General Dead-Shares Anti-Inflation Bound (`dead_shares_inflation_bound`)**:
+/-- **Thresholded Dead-Shares Anti-Inflation Bound (`dead_shares_inflation_bound`)**:
     For any permanent dead-share floor `D ≥ 1`, attacker shares `s`, initial assets `cap`,
-    attacker donation `C`, and victim deposit `A`, whenever `s * cap ≤ C * (D * D + (D - 1) * s)`,
-    the attacker's post-victim exit is bounded by `redemptionOf s (D + s) cap + C`. -/
+    attacker donation `C`, and victim deposit `A`, under the quadratic donation threshold
+    `s * cap ≤ C * (D * D + (D - 1) * s)`, the attacker's post-victim exit is bounded by
+    `redemptionOf s (D + s) cap + C` (note that for `D = 1` and `C < s * cap`, small victim
+    deposits outside `hCond` can still incur rounding gain). -/
 theorem dead_shares_inflation_bound (D s cap C A : Nat)
     (hD : 1 ≤ D) (hN1 : 0 < cap + C)
     (hCond : s * cap ≤ C * (D * D + (D - 1) * s)) :
@@ -1064,6 +1238,27 @@ theorem trace_preserves_backing_ge_virtual {cfg : PoolConfig} {Ext : PoolState �
   have ⟨hS1, hRat⟩ := trace_ratio_monotone hExtNonNeg hS0 hTr
   exact ⟨hS1, BackingGeVirtual.of_ratioLe hS0 hBack0 hRat⟩
 
+/-- **Trace-Level Safe-Offset Anti-Profit (`safeOffset_trace_inflation_no_profit`)**:
+    After any non-dilutive `SharePoolTrace` from genesis `⟨0, 0⟩` to `s1` under
+    `cfg.SafeOffset`, a new deposit `victim` lets pre-existing shareholders redeem at most
+    `s1.totalAssets` real assets (`attOut ≤ s1.totalAssets`). -/
+theorem safeOffset_trace_inflation_no_profit
+    (cfg : PoolConfig) {Ext : PoolState → Nat → Prop}
+    (hExtNonNeg : ∀ st newA, Ext st newA → st.totalAssets ≤ newA)
+    {s1 : PoolState} (victim : Nat) (hSafe : cfg.SafeOffset)
+    (hTr : SharePoolTrace cfg Ext ⟨0, 0⟩ s1) :
+    let vicSh := mintShares cfg victim s1.totalShares s1.totalAssets
+    let attOut := redeemAssets cfg s1.totalShares (s1.totalShares + vicSh) (s1.totalAssets + victim)
+    let vicOut := redeemAssets cfg vicSh (s1.totalShares + vicSh) (s1.totalAssets + victim)
+    attOut ≤ s1.totalAssets ∧
+    vicOut ≤ victim ∧
+    (victim - vicOut) * (s1.totalShares + cfg.vShares + vicSh) ≤
+      (s1.totalShares + cfg.vShares + vicSh - 1) + (s1.totalAssets + cfg.vAssets - 1) := by
+  have hS0 : 0 < (0 : Nat) + cfg.vShares := by simpa using hSafe.pos.1
+  have hB0 : BackingGeVirtual cfg ⟨0, 0⟩ := by simp [BackingGeVirtual]
+  have ⟨_, hBack1⟩ := trace_preserves_backing_ge_virtual hExtNonNeg hS0 hB0 hTr
+  exact safeOffset_backing_inflation_no_profit cfg s1.totalShares s1.totalAssets victim hSafe hBack1
+
 /-- **Late-Depositor Cash Floor Under Bounded External Loss (`late_depositor_cash_floor_with_loss_bound`)**:
     A depositor entering at `s0` with `amount` receives `minted = mintShares cfg amount s0.S s0.A`,
     transitioning `s0 → s1`. After ANY trace `s1 → s2` preserving a `retained / scale` ratio
@@ -1370,30 +1565,37 @@ theorem trace_asset_conservation {cfg : PoolConfig} {Ext : PoolState → Nat →
 /-! ### 4. Generic Delayed-Exit & Cooldown Receipt Theory (`ExitReceipt`) -/
 
 /-- Generic delayed-exit and cooldown receipt state for vaults, insurance pools,
-    and staking/LP receipts. -/
+    and staking/LP receipts.
+    - `exitCapRemaining`: snapshotted exit-cap budget consumed proportionally across partial exits.
+    - `minRewardSize`: smallest total `shares` held across deposits/exits (`≤ shares`).
+    - `activeShares`: non-queued shares (`shares - pendingExitShares`) eligible for accrual. -/
 structure ExitReceipt where
   shares            : Nat
   startSlot         : Nat
   exitReqSlot       : Nat
   pendingExitShares : Nat
+  exitCapRemaining  : Nat
   minRewardSize     : Nat
   deriving DecidableEq, Repr
 
 namespace ExitReceipt
 
-/-- Fresh empty receipt with zero shares and zero pending exits. -/
-def empty : ExitReceipt := ⟨0, 0, 0, 0, 0⟩
+/-- Fresh empty receipt with zero shares, zero pending exits, and zero remaining exit cap. -/
+def empty : ExitReceipt := ⟨0, 0, 0, 0, 0, 0⟩
 
 /-- Structural receipt invariant: pending exit shares and minimum reward size are bounded
-    by owned shares, positive shares imply positive minimum size, and clearing pending
-    shares clears `exitReqSlot`. -/
+    by owned shares, positive shares imply positive minimum size, clearing pending shares
+    clears `exitReqSlot` and `exitCapRemaining`, and an active pending exit obeys
+    `startSlot ≤ exitReqSlot`. -/
 def inv (r : ExitReceipt) : Prop :=
   r.pendingExitShares ≤ r.shares ∧
   r.minRewardSize ≤ r.shares ∧
   (0 < r.shares → 0 < r.minRewardSize) ∧
-  (r.pendingExitShares = 0 → r.exitReqSlot = 0)
+  (r.pendingExitShares = 0 → r.exitReqSlot = 0) ∧
+  (r.pendingExitShares = 0 → r.exitCapRemaining = 0) ∧
+  (0 < r.pendingExitShares → r.startSlot ≤ r.exitReqSlot)
 
-/-- Duration of the current/last reward window `[startSlot, exitReqSlot]`. -/
+/-- Duration of the current pending reward window `[startSlot, exitReqSlot]`. -/
 @[inline] def rewardWindow (r : ExitReceipt) : Nat :=
   r.exitReqSlot - r.startSlot
 
@@ -1401,95 +1603,146 @@ def inv (r : ExitReceipt) : Prop :=
 @[inline] def activeShares (r : ExitReceipt) : Nat :=
   r.shares - r.pendingExitShares
 
-/-- Deposit transition: increases shares, advances `startSlot := max r.startSlot curSlot`,
-    and tracks the smallest active share balance held (`minRewardSize`). -/
-def onDeposit (r : ExitReceipt) (mintSh curSlot : Nat) : ExitReceipt :=
-  let newSh := r.shares + mintSh
-  let newMin := if r.shares = 0 then newSh else min r.minRewardSize newSh
-  { r with
-    shares := newSh
-    startSlot := max r.startSlot curSlot
-    minRewardSize := newMin }
-
-/-- Exit-request transition: when no exit is currently pending and `0 < reqSh ≤ r.shares`,
-    locks `exitReqSlot := curSlot` and records `pendingExitShares := reqSh`. -/
-def onRequestExit (r : ExitReceipt) (reqSh curSlot : Nat) : Option ExitReceipt :=
-  if r.pendingExitShares = 0 ∧ 0 < reqSh ∧ reqSh ≤ r.shares then
+/-- Deposit transition: requires no pending exit (`r.pendingExitShares = 0`) and nonzero
+    mint (`0 < mintSh`), increases shares, advances `startSlot := max r.startSlot curSlot`,
+    and tracks the smallest total `shares` balance held (`minRewardSize`).
+    Rejecting deposits during a pending exit prevents a late/zero deposit from pushing
+    `startSlot` past `exitReqSlot` and collapsing `rewardWindow`. -/
+def onDeposit (r : ExitReceipt) (mintSh curSlot : Nat) : Option ExitReceipt :=
+  if r.pendingExitShares = 0 ∧ 0 < mintSh then
+    let newSh := r.shares + mintSh
+    let newMin := if r.shares = 0 then newSh else min r.minRewardSize newSh
     some { r with
-      exitReqSlot := curSlot
-      pendingExitShares := reqSh }
+      shares := newSh
+      startSlot := max r.startSlot curSlot
+      minRewardSize := newMin }
   else
     none
 
-/-- Exit-cancellation transition: clears pending exit state and resets/advances
-    `startSlot := max r.startSlot curSlot` so a fresh cooldown/reward window starts. -/
+/-- Exit-request transition: when no exit is currently pending, `0 < reqSh ≤ r.shares`,
+    and `r.startSlot ≤ curSlot`, locks `exitReqSlot := curSlot`,
+    `pendingExitShares := reqSh`, and `exitCapRemaining := cap`. -/
+def onRequestExit (r : ExitReceipt) (reqSh cap curSlot : Nat) : Option ExitReceipt :=
+  if r.pendingExitShares = 0 ∧ 0 < reqSh ∧ reqSh ≤ r.shares ∧ r.startSlot ≤ curSlot then
+    some { r with
+      exitReqSlot := curSlot
+      pendingExitShares := reqSh
+      exitCapRemaining := cap }
+  else
+    none
+
+/-- Exit-cancellation transition: when an exit is pending, clears `exitReqSlot`,
+    `pendingExitShares`, and `exitCapRemaining`, and advances
+    `startSlot := max r.startSlot curSlot`; when idle, leaves `r` unchanged. -/
 def onCancelExit (r : ExitReceipt) (curSlot : Nat) : ExitReceipt :=
-  { r with
-    startSlot := max r.startSlot curSlot
-    exitReqSlot := 0
-    pendingExitShares := 0 }
+  if 0 < r.pendingExitShares then
+    { r with
+      startSlot := max r.startSlot curSlot
+      exitReqSlot := 0
+      pendingExitShares := 0
+      exitCapRemaining := 0 }
+  else
+    r
 
 /-- Delayed exit execution: requires a pending exit, `0 < burnSh ≤ r.pendingExitShares`,
-    `burnSh ≤ r.shares`, and `r.exitReqSlot + delay ≤ curSlot`. -/
+    `burnSh ≤ r.shares`, and `r.exitReqSlot + delay ≤ curSlot`. Decrements
+    `exitCapRemaining` proportionally by `⌊burnSh * exitCapRemaining / pendingExitShares⌋`
+    (clearing to `0` when all pending shares drain). -/
 def onExecuteExit (delay : Nat) (r : ExitReceipt) (burnSh curSlot : Nat) :
     Option ExitReceipt :=
   if 0 < r.pendingExitShares ∧ 0 < burnSh ∧ burnSh ≤ r.pendingExitShares ∧
      burnSh ≤ r.shares ∧ r.exitReqSlot + delay ≤ curSlot then
     let remSh := r.shares - burnSh
     let remPend := r.pendingExitShares - burnSh
+    let sliceCap := burnSh * r.exitCapRemaining / r.pendingExitShares
     some {
       shares := remSh
       startSlot := r.startSlot
       exitReqSlot := if remPend = 0 then 0 else r.exitReqSlot
       pendingExitShares := remPend
+      exitCapRemaining := if remPend = 0 then 0 else r.exitCapRemaining - sliceCap
       minRewardSize := if remSh = 0 then 0 else min r.minRewardSize remSh }
   else
     none
 
 theorem empty_inv : empty.inv := by
-  refine ⟨Nat.le_refl 0, Nat.le_refl 0, fun h => absurd h (Nat.lt_irrefl 0), fun _ => rfl⟩
+  refine ⟨Nat.le_refl 0, Nat.le_refl 0, fun h => absurd h (Nat.lt_irrefl 0),
+    fun _ => rfl, fun _ => rfl, fun h => absurd h (Nat.lt_irrefl 0)⟩
 
-theorem onDeposit_inv (r : ExitReceipt) (mintSh curSlot : Nat) (hInv : r.inv) :
-    (r.onDeposit mintSh curSlot).inv := by
-  obtain ⟨hPend, hMin, hPos, hReq⟩ := hInv
-  unfold onDeposit inv
-  dsimp only
-  refine ⟨Nat.le_trans hPend (Nat.le_add_right _ _), ?_, ?_, hReq⟩
-  · by_cases hz : r.shares = 0
-    · simp [hz]
-    · simp [hz, Nat.min_le_right]
-  · intro hNewPos
-    by_cases hz : r.shares = 0
-    · simpa [hz] using hNewPos
-    · simp only [hz, ↓reduceIte]
-      have hOldPos := hPos (Nat.pos_of_ne_zero hz)
-      exact Nat.lt_min.mpr ⟨hOldPos, hNewPos⟩
+theorem onDeposit_while_pending_none (r : ExitReceipt) (mintSh curSlot : Nat)
+    (hPend : 0 < r.pendingExitShares) :
+    r.onDeposit mintSh curSlot = none := by
+  unfold onDeposit
+  have hNot : ¬ (r.pendingExitShares = 0 ∧ 0 < mintSh) := by omega
+  simp only [hNot, ↓reduceIte]
 
-theorem onRequestExit_inv (r r' : ExitReceipt) (reqSh curSlot : Nat) (hInv : r.inv)
-    (hOk : r.onRequestExit reqSh curSlot = some r') :
+theorem onDeposit_zero_none (r : ExitReceipt) (curSlot : Nat) :
+    r.onDeposit 0 curSlot = none := by
+  unfold onDeposit
+  simp
+
+theorem onDeposit_inv (r r' : ExitReceipt) (mintSh curSlot : Nat) (hInv : r.inv)
+    (hOk : r.onDeposit mintSh curSlot = some r') :
     r'.inv := by
-  obtain ⟨_, hMin, hPos, _⟩ := hInv
+  obtain ⟨_, hMin, hPos, hReq, hCap, _⟩ := hInv
+  unfold onDeposit at hOk
+  split at hOk
+  · rename_i hCond
+    cases hOk
+    refine ⟨by dsimp only; omega, ?_, ?_, fun _ => hReq hCond.1, fun _ => hCap hCond.1,
+      fun hP => absurd hP (by dsimp only; omega)⟩
+    · dsimp only
+      by_cases hz : r.shares = 0
+      · simp [hz]
+      · simp [hz, Nat.min_le_right]
+    · intro hNewPos
+      dsimp only at hNewPos ⊢
+      by_cases hz : r.shares = 0
+      · simpa [hz] using hNewPos
+      · simp only [hz, ↓reduceIte]
+        have hOldPos := hPos (Nat.pos_of_ne_zero hz)
+        exact Nat.lt_min.mpr ⟨hOldPos, hNewPos⟩
+  · cases hOk
+
+theorem onRequestExit_inv (r r' : ExitReceipt) (reqSh cap curSlot : Nat) (hInv : r.inv)
+    (hOk : r.onRequestExit reqSh cap curSlot = some r') :
+    r'.inv := by
+  obtain ⟨_, hMin, hPos, _, _, _⟩ := hInv
   unfold onRequestExit at hOk
   split at hOk
   · rename_i hCond
     cases hOk
-    exact ⟨hCond.2.2, hMin, hPos, fun hz => absurd hz (Nat.ne_of_gt hCond.2.1)⟩
+    refine ⟨hCond.2.2.1, hMin, hPos, fun hz => absurd hz (Nat.ne_of_gt hCond.2.1),
+      fun hz => absurd hz (Nat.ne_of_gt hCond.2.1), fun _ => hCond.2.2.2⟩
   · cases hOk
+
+theorem onCancelExit_zero_pending_eq_self (r : ExitReceipt) (curSlot : Nat)
+    (hz : r.pendingExitShares = 0) :
+    r.onCancelExit curSlot = r := by
+  unfold onCancelExit
+  have hNot : ¬ (0 < r.pendingExitShares) := by omega
+  simp only [hNot, ↓reduceIte]
 
 theorem onCancelExit_inv (r : ExitReceipt) (curSlot : Nat) (hInv : r.inv) :
     (r.onCancelExit curSlot).inv := by
-  obtain ⟨_, hMin, hPos, _⟩ := hInv
-  exact ⟨Nat.zero_le _, hMin, hPos, fun _ => rfl⟩
+  obtain ⟨hPend, hMin, hPos, hReq, hCap, hStart⟩ := hInv
+  unfold onCancelExit
+  by_cases hP : 0 < r.pendingExitShares
+  · simp only [hP, ↓reduceIte]
+    exact ⟨Nat.zero_le _, hMin, hPos, fun _ => rfl, fun _ => rfl,
+      fun h => absurd h (Nat.lt_irrefl 0)⟩
+  · simp only [hP, ↓reduceIte]
+    exact ⟨hPend, hMin, hPos, hReq, hCap, hStart⟩
 
 theorem onExecuteExit_inv (delay : Nat) (r r' : ExitReceipt) (burnSh curSlot : Nat)
     (hInv : r.inv) (hOk : r.onExecuteExit delay burnSh curSlot = some r') :
     r'.inv := by
-  obtain ⟨hPend, hMin, hPos, _⟩ := hInv
+  obtain ⟨hPend, hMin, hPos, _, _, hStart⟩ := hInv
   unfold onExecuteExit at hOk
   split at hOk
   · rename_i hCond
     cases hOk
-    refine ⟨?_, ?_, ?_, ?_⟩
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
     · dsimp only; omega
     · dsimp only
       split
@@ -1504,18 +1757,26 @@ theorem onExecuteExit_inv (delay : Nat) (r r' : ExitReceipt) (burnSh curSlot : N
     · intro hRemPend
       dsimp only at hRemPend ⊢
       simp [hRemPend]
+    · intro hRemPend
+      dsimp only at hRemPend ⊢
+      simp [hRemPend]
+    · intro hRemPendPos
+      dsimp only at hRemPendPos ⊢
+      have hNe : r.pendingExitShares - burnSh ≠ 0 := Nat.ne_of_gt hRemPendPos
+      simp only [hNe, ↓reduceIte]
+      exact hStart hCond.1
   · cases hOk
 
 /-- **Unified Invariant Preservation (`receipt_inv_preserved`)**:
     Every `ExitReceipt` transition (`onDeposit`, `onRequestExit`, `onCancelExit`,
     `onExecuteExit`) preserves `ExitReceipt.inv`. -/
 theorem receipt_inv_preserved (delay : Nat) (r : ExitReceipt) (hInv : r.inv) :
-    (∀ mintSh curSlot, (r.onDeposit mintSh curSlot).inv) ∧
-    (∀ reqSh curSlot r', r.onRequestExit reqSh curSlot = some r' → r'.inv) ∧
+    (∀ mintSh curSlot r', r.onDeposit mintSh curSlot = some r' → r'.inv) ∧
+    (∀ reqSh cap curSlot r', r.onRequestExit reqSh cap curSlot = some r' → r'.inv) ∧
     (∀ curSlot, (r.onCancelExit curSlot).inv) ∧
     (∀ burnSh curSlot r', r.onExecuteExit delay burnSh curSlot = some r' → r'.inv) :=
-  ⟨fun m c => onDeposit_inv r m c hInv,
-   fun req c r' h => onRequestExit_inv r r' req c hInv h,
+  ⟨fun m c r' h => onDeposit_inv r r' m c hInv h,
+   fun req cap c r' h => onRequestExit_inv r r' req cap c hInv h,
    fun c => onCancelExit_inv r c hInv,
    fun b c r' h => onExecuteExit_inv delay r r' b c hInv h⟩
 
@@ -1551,8 +1812,8 @@ theorem onExecuteExit_lt_unlock_none (delay : Nat) (r : ExitReceipt) (burnSh exe
     When `0 < delay`, requesting an exit at `reqSlot` and executing it in the same slot
     (or any `execSlot < reqSlot + delay`) is impossible. -/
 theorem no_same_slot_sandwich (delay : Nat) (r r1 r2 : ExitReceipt)
-    (reqSh burnSh reqSlot execSlot : Nat) (hDelay : 0 < delay)
-    (hReq : r.onRequestExit reqSh reqSlot = some r1)
+    (reqSh cap burnSh reqSlot execSlot : Nat) (hDelay : 0 < delay)
+    (hReq : r.onRequestExit reqSh cap reqSlot = some r1)
     (hExec : r1.onExecuteExit delay burnSh execSlot = some r2) :
     reqSlot + delay ≤ execSlot ∧ reqSlot < execSlot ∧ execSlot ≠ reqSlot := by
   have hReqSlot : r1.exitReqSlot = reqSlot := by
@@ -1571,8 +1832,8 @@ theorem no_same_slot_sandwich (delay : Nat) (r r1 r2 : ExitReceipt)
 /-- Same-slot refusal: requesting at `reqSlot` with `0 < delay` makes `onExecuteExit`
     in `reqSlot` return `none`. -/
 theorem onRequestExit_same_slot_execute_none (delay : Nat) (r r1 : ExitReceipt)
-    (reqSh burnSh reqSlot : Nat) (hDelay : 0 < delay)
-    (hReq : r.onRequestExit reqSh reqSlot = some r1) :
+    (reqSh cap burnSh reqSlot : Nat) (hDelay : 0 < delay)
+    (hReq : r.onRequestExit reqSh cap reqSlot = some r1) :
     r1.onExecuteExit delay burnSh reqSlot = none := by
   have hReqSlot : r1.exitReqSlot = reqSlot := by
     unfold onRequestExit at hReq
@@ -1589,73 +1850,98 @@ theorem onExecuteExit_zero_pending_none (delay : Nat) (r : ExitReceipt) (burnSh 
       burnSh ≤ r.shares ∧ r.exitReqSlot + delay ≤ curSlot) := by omega
   simp only [hNot, ↓reduceIte]
 
-theorem onRequestExit_while_pending_none (r : ExitReceipt) (reqSh curSlot : Nat)
+theorem onRequestExit_while_pending_none (r : ExitReceipt) (reqSh cap curSlot : Nat)
     (hPend : 0 < r.pendingExitShares) :
-    r.onRequestExit reqSh curSlot = none := by
+    r.onRequestExit reqSh cap curSlot = none := by
   unfold onRequestExit
-  have hNot : ¬ (r.pendingExitShares = 0 ∧ 0 < reqSh ∧ reqSh ≤ r.shares) := by omega
+  have hNot : ¬ (r.pendingExitShares = 0 ∧ 0 < reqSh ∧ reqSh ≤ r.shares ∧
+      r.startSlot ≤ curSlot) := by omega
+  simp only [hNot, ↓reduceIte]
+
+theorem onRequestExit_before_startSlot_none (r : ExitReceipt) (reqSh cap curSlot : Nat)
+    (hEarly : curSlot < r.startSlot) :
+    r.onRequestExit reqSh cap curSlot = none := by
+  unfold onRequestExit
+  have hNot : ¬ (r.pendingExitShares = 0 ∧ 0 < reqSh ∧ reqSh ≤ r.shares ∧
+      r.startSlot ≤ curSlot) := by omega
   simp only [hNot, ↓reduceIte]
 
 /-- **Reward Window & Active Size Cap (`reward_window_capped`)**:
-    1. A deposit at `entrySlot` followed by `onRequestExit` at `reqSlot` bounds the active
-       reward window by `r1.rewardWindow ≤ reqSlot - entrySlot` (and any `[a, b]` inside
-       `[r1.startSlot, r1.exitReqSlot]` satisfies `b - a ≤ r1.rewardWindow ≤ reqSlot - entrySlot`);
-    2. Canceling an exit at `entrySlot` resets `startSlot` so any subsequent `onRequestExit` at
-       `reqSlot` likewise bounds `r1.rewardWindow ≤ reqSlot - entrySlot`;
-    3. `minRewardSize` never grows on top-ups when `0 < r.shares` and never exceeds `shares`;
+    1. Depositing `mintSh > 0` at `entrySlot` followed by `onRequestExit` at `reqSlot` bounds
+       the active reward window by `r1.rewardWindow ≤ reqSlot - entrySlot` (and any `[a, b]`
+       inside `[r1.startSlot, r1.exitReqSlot]` satisfies
+       `b - a ≤ r1.rewardWindow ≤ reqSlot - entrySlot`);
+    2. Canceling an active pending exit at `entrySlot` resets `startSlot` so any subsequent
+       `onRequestExit` at `reqSlot` likewise bounds `r1.rewardWindow ≤ reqSlot - entrySlot`;
+    3. `minRewardSize` never grows on top-ups when `0 < r.shares` and stays `≤ shares`;
     4. Requesting all `r.shares` freezes `activeShares` to `0`. -/
-theorem reward_window_capped (r : ExitReceipt) (mintSh reqSh entrySlot reqSlot : Nat) :
-    (∀ r1, (r.onDeposit mintSh entrySlot).onRequestExit reqSh reqSlot = some r1 →
+theorem reward_window_capped (r : ExitReceipt) (mintSh reqSh cap entrySlot reqSlot : Nat) :
+    (∀ rD r1, r.onDeposit mintSh entrySlot = some rD →
+      rD.onRequestExit reqSh cap reqSlot = some r1 →
       entrySlot ≤ r1.startSlot ∧
       r1.exitReqSlot = reqSlot ∧
       r1.rewardWindow ≤ reqSlot - entrySlot ∧
       (∀ a b, r1.startSlot ≤ a → a ≤ b → b ≤ r1.exitReqSlot →
         b - a ≤ r1.rewardWindow ∧ b - a ≤ reqSlot - entrySlot)) ∧
-    (∀ r1, (r.onCancelExit entrySlot).onRequestExit reqSh reqSlot = some r1 →
+    (0 < r.pendingExitShares →
+      ∀ r1, (r.onCancelExit entrySlot).onRequestExit reqSh cap reqSlot = some r1 →
       entrySlot ≤ r1.startSlot ∧
       r1.exitReqSlot = reqSlot ∧
       r1.rewardWindow ≤ reqSlot - entrySlot ∧
       (∀ a b, r1.startSlot ≤ a → a ≤ b → b ≤ r1.exitReqSlot →
         b - a ≤ r1.rewardWindow ∧ b - a ≤ reqSlot - entrySlot)) ∧
-    (0 < r.shares → (r.onDeposit mintSh entrySlot).minRewardSize ≤ r.minRewardSize) ∧
-    (∀ r1, r.onRequestExit r.shares reqSlot = some r1 → r1.activeShares = 0) := by
+    (0 < r.shares → ∀ rD, r.onDeposit mintSh entrySlot = some rD →
+      rD.minRewardSize ≤ r.minRewardSize) ∧
+    (∀ r1, r.onRequestExit r.shares cap reqSlot = some r1 → r1.activeShares = 0) := by
   refine ⟨?_, ?_, ?_, ?_⟩
-  · intro r1 hOk
-    unfold onRequestExit at hOk
-    split at hOk
-    · cases hOk
-      dsimp only [onDeposit, rewardWindow] at *
+  · intro rD r1 hDep hReq
+    have hDepStart : entrySlot ≤ rD.startSlot := by
+      unfold onDeposit at hDep
+      split at hDep
+      · cases hDep; exact Nat.le_max_right _ _
+      · cases hDep
+    unfold onRequestExit at hReq
+    split at hReq
+    · rename_i hCond
+      cases hReq
+      dsimp only [rewardWindow] at *
+      have hStart : entrySlot ≤ rD.startSlot := hDepStart
+      refine ⟨hStart, rfl, Nat.sub_le_sub_left hStart reqSlot, fun a b ha hab hb => ?_⟩
+      omega
+    · cases hReq
+  · intro hPend r1 hReq
+    unfold onCancelExit at hReq
+    simp only [hPend, ↓reduceIte] at hReq
+    unfold onRequestExit at hReq
+    split at hReq
+    · cases hReq
+      dsimp only [rewardWindow] at *
       have hStart : entrySlot ≤ max r.startSlot entrySlot := Nat.le_max_right _ _
       refine ⟨hStart, rfl, Nat.sub_le_sub_left hStart reqSlot, fun a b ha hab hb => ?_⟩
       omega
-    · cases hOk
-  · intro r1 hOk
-    unfold onRequestExit at hOk
-    split at hOk
-    · cases hOk
-      dsimp only [onCancelExit, rewardWindow] at *
-      have hStart : entrySlot ≤ max r.startSlot entrySlot := Nat.le_max_right _ _
-      refine ⟨hStart, rfl, Nat.sub_le_sub_left hStart reqSlot, fun a b ha hab hb => ?_⟩
-      omega
-    · cases hOk
-  · intro hPos
-    unfold onDeposit
-    have hNe : r.shares ≠ 0 := Nat.ne_of_gt hPos
-    simp only [hNe, ↓reduceIte]
-    exact Nat.min_le_left _ _
-  · intro r1 hOk
-    unfold onRequestExit at hOk
-    split at hOk
-    · cases hOk
+    · cases hReq
+  · intro hPos rD hDep
+    unfold onDeposit at hDep
+    split at hDep
+    · cases hDep
+      have hNe : r.shares ≠ 0 := Nat.ne_of_gt hPos
+      simp only [hNe, ↓reduceIte]
+      exact Nat.min_le_left _ _
+    · cases hDep
+  · intro r1 hReq
+    unfold onRequestExit at hReq
+    split at hReq
+    · cases hReq
       simp [activeShares]
-    · cases hOk
+    · cases hReq
 
-/-- Monotonic-slot multi-step receipt trace across all 4 receipt transitions. -/
+/-- Multi-step receipt transition across all 4 guarded `ExitReceipt` operations. -/
 inductive ReceiptStep (delay : Nat) : Nat → ExitReceipt → ExitReceipt → Prop where
-  | deposit (r : ExitReceipt) (mintSh curSlot : Nat) :
-      ReceiptStep delay curSlot r (r.onDeposit mintSh curSlot)
-  | requestExit (r r' : ExitReceipt) (reqSh curSlot : Nat)
-      (hOk : r.onRequestExit reqSh curSlot = some r') :
+  | deposit (r r' : ExitReceipt) (mintSh curSlot : Nat)
+      (hOk : r.onDeposit mintSh curSlot = some r') :
+      ReceiptStep delay curSlot r r'
+  | requestExit (r r' : ExitReceipt) (reqSh cap curSlot : Nat)
+      (hOk : r.onRequestExit reqSh cap curSlot = some r') :
       ReceiptStep delay curSlot r r'
   | cancelExit (r : ExitReceipt) (curSlot : Nat) :
       ReceiptStep delay curSlot r (r.onCancelExit curSlot)
@@ -1677,14 +1963,99 @@ theorem ReceiptTrace.preserves_inv {delay : Nat} {r0 r1 : ExitReceipt}
   | refl => exact hInv0
   | step _ hSt ih =>
     cases hSt with
-    | deposit _ mintSh _ => exact onDeposit_inv _ mintSh _ ih
-    | requestExit _ _ reqSh _ hOk => exact onRequestExit_inv _ _ reqSh _ ih hOk
+    | deposit _ _ _ _ hOk => exact onDeposit_inv _ _ _ _ ih hOk
+    | requestExit _ _ _ _ _ hOk => exact onRequestExit_inv _ _ _ _ _ ih hOk
     | cancelExit _ _ => exact onCancelExit_inv _ _ ih
-    | executeExit _ _ burnSh _ hOk => exact onExecuteExit_inv delay _ _ burnSh _ ih hOk
+    | executeExit _ _ _ _ hOk => exact onExecuteExit_inv delay _ _ _ _ ih hOk
+
+theorem ReceiptStep.startSlot_monotone {delay curSlot : Nat} {r0 r1 : ExitReceipt}
+    (hSt : ReceiptStep delay curSlot r0 r1) : r0.startSlot ≤ r1.startSlot := by
+  cases hSt with
+  | deposit _ _ _ _ hOk =>
+    unfold onDeposit at hOk
+    split at hOk
+    · cases hOk; exact Nat.le_max_left _ _
+    · cases hOk
+  | requestExit _ _ _ _ _ hOk =>
+    unfold onRequestExit at hOk
+    split at hOk
+    · cases hOk; exact Nat.le_refl _
+    · cases hOk
+  | cancelExit _ _ =>
+    unfold onCancelExit
+    by_cases hP : 0 < r0.pendingExitShares
+    · simp only [hP, ↓reduceIte]; exact Nat.le_max_left _ _
+    · simp only [hP, ↓reduceIte]; exact Nat.le_refl _
+  | executeExit _ _ _ _ hOk =>
+    unfold onExecuteExit at hOk
+    split at hOk
+    · cases hOk; exact Nat.le_refl _
+    · cases hOk
+
+theorem ReceiptTrace.startSlot_monotone {delay : Nat} {r0 r1 : ExitReceipt}
+    (hTr : ReceiptTrace delay r0 r1) : r0.startSlot ≤ r1.startSlot := by
+  induction hTr with
+  | refl => exact Nat.le_refl _
+  | step _ hSt ih => exact Nat.le_trans ih hSt.startSlot_monotone
+
+/-- No `ReceiptStep` keeping a pending exit alive (`0 < r.pendingExitShares` and
+    `0 < r'.pendingExitShares`) can alter `startSlot`, `exitReqSlot`, or `rewardWindow`
+    (`deposit`, `requestExit`, and `cancelExit` are all ruled out). -/
+theorem ReceiptStep.while_pending_preserves_window {delay curSlot : Nat} {r r' : ExitReceipt}
+    (hPend : 0 < r.pendingExitShares) (hPend' : 0 < r'.pendingExitShares)
+    (hSt : ReceiptStep delay curSlot r r') :
+    r'.startSlot = r.startSlot ∧
+    r'.exitReqSlot = r.exitReqSlot ∧
+    r'.rewardWindow = r.rewardWindow := by
+  cases hSt with
+  | deposit _ _ mintSh _ hOk =>
+    exact absurd hOk (by rw [onDeposit_while_pending_none r mintSh curSlot hPend]; simp)
+  | requestExit _ _ reqSh cap _ hOk =>
+    exact absurd hOk (by rw [onRequestExit_while_pending_none r reqSh cap curSlot hPend]; simp)
+  | cancelExit _ _ =>
+    unfold onCancelExit at hPend'
+    simp only [hPend, ↓reduceIte] at hPend'
+    exact absurd hPend' (Nat.lt_irrefl 0)
+  | executeExit _ _ burnSh _ hOk =>
+    unfold onExecuteExit at hOk
+    split at hOk
+    · cases hOk
+      dsimp only at hPend' ⊢
+      have hNe : r.pendingExitShares - burnSh ≠ 0 := Nat.ne_of_gt hPend'
+      refine ⟨rfl, ?_, ?_⟩
+      · simp only [hNe, ↓reduceIte]
+      · simp only [rewardWindow, hNe, ↓reduceIte]
+    · cases hOk
+
+/-- **Trace-Level Reward Window Cap (`trace_reward_window_capped`)**:
+    Across ANY arbitrary `ReceiptTrace` starting from `r0` (including deposits, requests,
+    cancellations, and partial/full exits), `rN.inv` holds, `r0.startSlot ≤ rN.startSlot`,
+    and whenever an exit is pending (`0 < rN.pendingExitShares`), `rN.startSlot ≤ rN.exitReqSlot`,
+    `rN.rewardWindow ≤ rN.exitReqSlot - r0.startSlot`, and any `onDeposit` attempt fails
+    (preventing post-request deposits from collapsing or rewriting `rewardWindow`). -/
+theorem trace_reward_window_capped {delay : Nat} {r0 rN : ExitReceipt}
+    (hInv0 : r0.inv) (hTr : ReceiptTrace delay r0 rN) :
+    rN.inv ∧
+    r0.startSlot ≤ rN.startSlot ∧
+    (0 < rN.pendingExitShares →
+      rN.startSlot ≤ rN.exitReqSlot ∧
+      rN.rewardWindow ≤ rN.exitReqSlot - r0.startSlot ∧
+      (∀ mintSh curSlot, rN.onDeposit mintSh curSlot = none) ∧
+      (∀ a b, rN.startSlot ≤ a → a ≤ b → b ≤ rN.exitReqSlot →
+        b - a ≤ rN.rewardWindow ∧ b - a ≤ rN.exitReqSlot - r0.startSlot)) := by
+  have hInvN := hTr.preserves_inv hInv0
+  have hStart := hTr.startSlot_monotone
+  refine ⟨hInvN, hStart, fun hPend => ?_⟩
+  have hSe : rN.startSlot ≤ rN.exitReqSlot := hInvN.2.2.2.2.2 hPend
+  refine ⟨hSe, Nat.sub_le_sub_left hStart _,
+    fun mintSh curSlot => onDeposit_while_pending_none rN mintSh curSlot hPend,
+    fun a b ha hab hb => ?_⟩
+  unfold rewardWindow
+  exact ⟨by omega, by omega⟩
 
 end ExitReceipt
 
-/-! #### 4.1 Delayed-Exit Cap Snapshot & Downside Loss Absorption -/
+/-! #### 4.1 Delayed-Exit Cap Snapshot, Partial-Fill Budget & Downside Loss Absorption -/
 
 /-- Request-time payout cap snapshotted when queuing `reqShares`. -/
 def snapshotExitCap (cfg : PoolConfig) (reqShares totalShares totalAssets : Nat) : Nat :=
@@ -1725,6 +2096,241 @@ theorem cappedExitPayout_loss_absorbed (cfg : PoolConfig)
    withdraw_capped_preserves_ratio_ge cfg burnSh S A₁ _ hSh hS
      (cappedExitPayout_le_live cfg burnSh pendingSh exitCap S A₁)⟩
 
+/-- Stateful capped exit execution: runs `ExitReceipt.onExecuteExit`, computes the
+    capped payout against `r.pendingExitShares` and `r.exitCapRemaining`, and returns the
+    updated receipt `r'` (whose `exitCapRemaining` is decremented proportionally by
+    `⌊burnSh * r.exitCapRemaining / r.pendingExitShares⌋`). -/
+def ExitReceipt.onExecuteExitCapped (cfg : PoolConfig) (delay : Nat) (r : ExitReceipt)
+    (burnSh totalShares totalAssets curSlot : Nat) : Option (ExitReceipt × Nat) :=
+  match r.onExecuteExit delay burnSh curSlot with
+  | some r' =>
+    some (r', cappedExitPayout cfg burnSh r.pendingExitShares r.exitCapRemaining
+      totalShares totalAssets)
+  | none => none
+
+theorem ExitReceipt.onExecuteExitCapped_step (cfg : PoolConfig) (delay : Nat)
+    (r r' : ExitReceipt) (burnSh S A curSlot pay : Nat)
+    (hOk : r.onExecuteExitCapped cfg delay burnSh S A curSlot = some (r', pay)) :
+    r.onExecuteExit delay burnSh curSlot = some r' ∧
+    pay = cappedExitPayout cfg burnSh r.pendingExitShares r.exitCapRemaining S A ∧
+    pay ≤ redeemAssets cfg burnSh S A ∧
+    pay + r'.exitCapRemaining ≤ r.exitCapRemaining := by
+  unfold ExitReceipt.onExecuteExitCapped at hOk
+  split at hOk
+  · rename_i rEx hEx
+    simp only [Option.some.injEq, Prod.mk.injEq] at hOk
+    rcases hOk with ⟨rfl, rfl⟩
+    have hBurn := ExitReceipt.exit_burn_le_pending delay r rEx burnSh curSlot hEx
+    have hPendPos : 0 < r.pendingExitShares := Nat.lt_of_lt_of_le hBurn.1 hBurn.2.1
+    have hSliceLe : burnSh * r.exitCapRemaining / r.pendingExitShares ≤ r.exitCapRemaining :=
+      Nat.div_le_of_le_mul (Nat.mul_le_mul_right _ hBurn.2.1)
+    have hPaySlice : cappedExitPayout cfg burnSh r.pendingExitShares r.exitCapRemaining S A ≤
+        burnSh * r.exitCapRemaining / r.pendingExitShares :=
+      cappedExitPayout_le_cap cfg burnSh r.pendingExitShares r.exitCapRemaining S A
+    have hCapRem : rEx.exitCapRemaining =
+        if r.pendingExitShares - burnSh = 0 then 0
+        else r.exitCapRemaining - burnSh * r.exitCapRemaining / r.pendingExitShares := by
+      have hExUnf := hEx
+      unfold ExitReceipt.onExecuteExit at hExUnf
+      split at hExUnf
+      · cases hExUnf; rfl
+      · cases hExUnf
+    refine ⟨hEx, rfl, cappedExitPayout_le_live .., ?_⟩
+    rw [hCapRem]
+    split
+    · omega
+    · omega
+  · cases hOk
+
+/-- Arbitrary sequence of partial/full capped exit executions from `r0` to `r1` yielding
+    cumulative payout `totPay`, allowing pool state `(S, A)` to evolve arbitrarily between fills. -/
+inductive CappedExitTrace (cfg : PoolConfig) (delay : Nat) :
+    ExitReceipt → ExitReceipt → Nat → Prop where
+  | refl (r : ExitReceipt) : CappedExitTrace cfg delay r r 0
+  | step {r0 r1 r2 : ExitReceipt} {tot pay burnSh S A curSlot : Nat} :
+      CappedExitTrace cfg delay r0 r1 tot →
+      r1.onExecuteExitCapped cfg delay burnSh S A curSlot = some (r2, pay) →
+      CappedExitTrace cfg delay r0 r2 (tot + pay)
+
+/-- **Cumulative Partial-Exit Cap Conservation (`cumulative_partial_exits_le_cap`)**:
+    Across ANY sequence of partial or full `onExecuteExitCapped` executions starting from
+    `r0` (regardless of how pool `(S, A)` moves between fills), `rN.inv` is preserved,
+    `totPay + rN.exitCapRemaining ≤ r0.exitCapRemaining`, and total cumulative payout never
+    exceeds the snapshotted cap (`totPay ≤ r0.exitCapRemaining`). Moreover, if pending
+    shares remain positive throughout, `startSlot`, `exitReqSlot`, and `rewardWindow` stay
+    equal to `r0`. -/
+theorem cumulative_partial_exits_le_cap (cfg : PoolConfig) (delay : Nat)
+    {r0 rN : ExitReceipt} {totPay : Nat} (hInv0 : r0.inv)
+    (hTr : CappedExitTrace cfg delay r0 rN totPay) :
+    rN.inv ∧
+    totPay + rN.exitCapRemaining ≤ r0.exitCapRemaining ∧
+    totPay ≤ r0.exitCapRemaining ∧
+    rN.startSlot = r0.startSlot ∧
+    (0 < rN.pendingExitShares →
+      rN.exitReqSlot = r0.exitReqSlot ∧ rN.rewardWindow = r0.rewardWindow) := by
+  induction hTr with
+  | refl =>
+    exact ⟨hInv0, by omega, by omega, rfl, fun _ => ⟨rfl, rfl⟩⟩
+  | @step r1 r2 tot pay burnSh S A curSlot _ hStep ih =>
+    obtain ⟨hEx, _, _, hCapStep⟩ :=
+      ExitReceipt.onExecuteExitCapped_step cfg delay r1 r2 burnSh S A curSlot pay hStep
+    obtain ⟨hInv1, hBudg1, _, hStart1, hWin1⟩ := ih
+    have hInv2 := ExitReceipt.onExecuteExit_inv delay r1 r2 burnSh curSlot hInv1 hEx
+    have hBurn := ExitReceipt.exit_burn_le_pending delay r1 r2 burnSh curSlot hEx
+    have hPend1Pos : 0 < r1.pendingExitShares := Nat.lt_of_lt_of_le hBurn.1 hBurn.2.1
+    have ⟨hEqReq1, hEqWin1⟩ := hWin1 hPend1Pos
+    have hRecSt :=
+      (ExitReceipt.ReceiptStep.executeExit r1 r2 burnSh curSlot hEx).startSlot_monotone
+    have hStartEq12 : r2.startSlot = r1.startSlot := by
+      unfold ExitReceipt.onExecuteExit at hEx
+      split at hEx
+      · cases hEx; rfl
+      · cases hEx
+    refine ⟨hInv2, by omega, by omega, hStartEq12.trans hStart1, fun hPend2Pos => ?_⟩
+    have hW :=
+      (ExitReceipt.ReceiptStep.executeExit r1 r2 burnSh curSlot hEx).while_pending_preserves_window
+        hPend1Pos hPend2Pos
+    exact ⟨hW.2.1.trans hEqReq1, hW.2.2.trans hEqWin1⟩
+
+/-- Corollary starting directly from an `onRequestExit` snapshot (`snapshotExitCap`): total
+    payout across ANY sequence of partial fills is bounded by `snapshotExitCap cfg reqSh S₀ A₀`. -/
+theorem request_snapshot_partial_exits_le_cap (cfg : PoolConfig) (delay : Nat)
+    {r r0 rN : ExitReceipt} {reqSh reqSlot S₀ A₀ totPay : Nat}
+    (hInv : r.inv)
+    (hReq : r.onRequestExit reqSh (snapshotExitCap cfg reqSh S₀ A₀) reqSlot = some r0)
+    (hTr : CappedExitTrace cfg delay r0 rN totPay) :
+    rN.inv ∧ totPay ≤ snapshotExitCap cfg reqSh S₀ A₀ := by
+  have hInv0 := ExitReceipt.onRequestExit_inv r r0 reqSh _ reqSlot hInv hReq
+  have hCap0 : r0.exitCapRemaining = snapshotExitCap cfg reqSh S₀ A₀ := by
+    unfold ExitReceipt.onRequestExit at hReq
+    split at hReq
+    · cases hReq; rfl
+    · cases hReq
+  have hRes := cumulative_partial_exits_le_cap cfg delay hInv0 hTr
+  exact ⟨hRes.1, hCap0 ▸ hRes.2.2.1⟩
+
+/-! #### 4.2 Checked `UInt64` Cooldown Gate (Wraparound-Free) -/
+
+/-- Checked `UInt64` unlock slot `exitReqSlot + delay` rejecting `2^64` wraparound. -/
+@[inline] def cooldownUnlockSlot64 (exitReqSlot delay : UInt64)
+    (err : UInt64 := Err.arithmeticOverflow) : SolanaM UInt64 :=
+  checkedAdd64Err exitReqSlot delay err
+
+/-- Checked `UInt64` cooldown check: computes `unlockSlot` via `checkedAdd64Err` (refusing
+    `2^64` wraparound) and requires `curSlot ≥ unlockSlot`. -/
+@[inline] def requireCooldownElapsed64 (exitReqSlot delay curSlot : UInt64)
+    (err : UInt64 := Err.invalidArgument) : SolanaM Unit := do
+  let unlockSlot ← checkedAdd64Err exitReqSlot delay Err.arithmeticOverflow
+  SolanaM.require (curSlot >= unlockSlot) err
+
+theorem cooldownUnlockSlot64_pureM (exitReqSlot delay : UInt64)
+    (err : UInt64 := Err.arithmeticOverflow) :
+    PureM (cooldownUnlockSlot64 exitReqSlot delay err) :=
+  checkedAdd64Err_pureM exitReqSlot delay err
+
+theorem cooldownUnlockSlot64_metaPres (exitReqSlot delay : UInt64)
+    (err : UInt64 := Err.arithmeticOverflow) :
+    SvmMetaPres (cooldownUnlockSlot64 exitReqSlot delay err) :=
+  checkedAdd64Err_metaPres exitReqSlot delay err
+
+theorem cooldownUnlockSlot64_cpiPres (exitReqSlot delay : UInt64)
+    (err : UInt64 := Err.arithmeticOverflow) :
+    SvmCpiPres (cooldownUnlockSlot64 exitReqSlot delay err) :=
+  checkedAdd64Err_cpiPres exitReqSlot delay err
+
+theorem cooldownUnlockSlot64_memStackOr (exitReqSlot delay err r : UInt64) (W : Ptr → Prop)
+    {s s' : SvmState} (h : cooldownUnlockSlot64 exitReqSlot delay err s = .ok r s') :
+    MemStackOr s s' W :=
+  checkedAdd64Err_memStackOr exitReqSlot delay err r W h
+
+theorem cooldownUnlockSlot64_ok_iff (exitReqSlot delay err r : UInt64) (s s' : SvmState) :
+    cooldownUnlockSlot64 exitReqSlot delay err s = .ok r s' ↔
+      exitReqSlot.toNat + delay.toNat < 2 ^ 64 ∧
+      r = exitReqSlot + delay ∧
+      r.toNat = exitReqSlot.toNat + delay.toNat ∧
+      s' = s :=
+  checkedAdd64Err_ok_iff exitReqSlot delay err r s s'
+
+theorem requireCooldownElapsed64_pureM (exitReqSlot delay curSlot : UInt64)
+    (err : UInt64 := Err.invalidArgument) :
+    PureM (requireCooldownElapsed64 exitReqSlot delay curSlot err) :=
+  PureM.bind (checkedAdd64Err_pureM _ _ _) fun _ => PureM.require _ _
+
+theorem requireCooldownElapsed64_metaPres (exitReqSlot delay curSlot : UInt64)
+    (err : UInt64 := Err.invalidArgument) :
+    SvmMetaPres (requireCooldownElapsed64 exitReqSlot delay curSlot err) :=
+  SvmMetaPres.of_pureM (requireCooldownElapsed64_pureM exitReqSlot delay curSlot err)
+
+theorem requireCooldownElapsed64_cpiPres (exitReqSlot delay curSlot : UInt64)
+    (err : UInt64 := Err.invalidArgument) :
+    SvmCpiPres (requireCooldownElapsed64 exitReqSlot delay curSlot err) :=
+  SvmCpiPres.of_pureM (requireCooldownElapsed64_pureM exitReqSlot delay curSlot err)
+
+theorem requireCooldownElapsed64_memStackOr (exitReqSlot delay curSlot err : UInt64)
+    (W : Ptr → Prop) {s s' : SvmState}
+    (h : requireCooldownElapsed64 exitReqSlot delay curSlot err s = .ok () s') :
+    MemStackOr s s' W :=
+  MemStackOr.of_pureM (requireCooldownElapsed64_pureM exitReqSlot delay curSlot err) W h
+
+/-- Exact wraparound-free equivalence for `requireCooldownElapsed64`: succeeds iff
+    `exitReqSlot.toNat + delay.toNat < 2^64` AND `exitReqSlot.toNat + delay.toNat ≤ curSlot.toNat`. -/
+theorem requireCooldownElapsed64_ok_iff (exitReqSlot delay curSlot err : UInt64)
+    (s s' : SvmState) :
+    requireCooldownElapsed64 exitReqSlot delay curSlot err s = .ok () s' ↔
+      exitReqSlot.toNat + delay.toNat < 2 ^ 64 ∧
+      exitReqSlot.toNat + delay.toNat ≤ curSlot.toNat ∧
+      s' = s := by
+  unfold requireCooldownElapsed64
+  rw [bind_ok_iff]
+  constructor
+  · rintro ⟨unlockSlot, s1, hAdd, hReq⟩
+    have ⟨hNoWrap, rfl, hUnlNat, rfl⟩ :=
+      (checkedAdd64Err_ok_iff exitReqSlot delay Err.arithmeticOverflow unlockSlot s s1).mp hAdd
+    simp only [require_ok_iff, decide_eq_true_eq] at hReq
+    have hLe : unlockSlot.toNat ≤ curSlot.toNat := UInt64.le_iff_toNat_le.mp hReq.1
+    exact ⟨hNoWrap, hUnlNat ▸ hLe, hReq.2⟩
+  · rintro ⟨hNoWrap, hLe, rfl⟩
+    have hAdd := checkedAdd64Err_succeeds exitReqSlot delay Err.arithmeticOverflow s' hNoWrap
+    have hUnlNat : (exitReqSlot + delay).toNat = exitReqSlot.toNat + delay.toNat :=
+      u64_add_toNat_noWrap hNoWrap
+    have hGe : (curSlot >= exitReqSlot + delay) :=
+      UInt64.le_iff_toNat_le.mpr (by rw [hUnlNat]; exact hLe)
+    refine ⟨exitReqSlot + delay, s', hAdd, ?_⟩
+    simp [require_ok_iff, hGe]
+
+/-- Existential cooldown bridge matching the exact `Nat` `ExitReceipt` cooldown gate. -/
+theorem cooldown_u64_no_wrap_iff (exitReqSlot delay curSlot err : UInt64) (s : SvmState) :
+    (∃ s', requireCooldownElapsed64 exitReqSlot delay curSlot err s = .ok () s') ↔
+      exitReqSlot.toNat + delay.toNat < 2 ^ 64 ∧
+      exitReqSlot.toNat + delay.toNat ≤ curSlot.toNat := by
+  constructor
+  · rintro ⟨s', h⟩
+    have hOk := (requireCooldownElapsed64_ok_iff exitReqSlot delay curSlot err s s').mp h
+    exact ⟨hOk.1, hOk.2.1⟩
+  · rintro ⟨hNoWrap, hLe⟩
+    exact ⟨s, (requireCooldownElapsed64_ok_iff exitReqSlot delay curSlot err s s).mpr
+      ⟨hNoWrap, hLe, rfl⟩⟩
+
+/-- Wraparound rejection: whenever `2^64 ≤ exitReqSlot.toNat + delay.toNat`,
+    `requireCooldownElapsed64` fails with `Err.arithmeticOverflow` even if modulo-`2^64`
+    addition `exitReqSlot + delay` wraps below `curSlot`. -/
+theorem requireCooldownElapsed64_rejects_wrap (exitReqSlot delay curSlot err : UInt64)
+    (s : SvmState) (hWrap : 2 ^ 64 ≤ exitReqSlot.toNat + delay.toNat) :
+    requireCooldownElapsed64 exitReqSlot delay curSlot err s = .err Err.arithmeticOverflow s := by
+  unfold requireCooldownElapsed64
+  have hErr : checkedAdd64Err exitReqSlot delay Err.arithmeticOverflow s =
+      .err Err.arithmeticOverflow s :=
+    (checkedAdd64Err_err_iff exitReqSlot delay Err.arithmeticOverflow Err.arithmeticOverflow s s).mpr
+      ⟨hWrap, rfl, rfl⟩
+  simp [Bind.bind, SolanaM.bind, hErr]
+
+theorem requireCooldownElapsed64_rejects_same_slot (slot delay err : UInt64) (s s' : SvmState)
+    (hDelay : 0 < delay.toNat) :
+    requireCooldownElapsed64 slot delay slot err s ≠ .ok () s' := by
+  intro hOk
+  have h := (requireCooldownElapsed64_ok_iff slot delay slot err s s').mp hOk
+  omega
+
 /-! ### 5. Smoke Witnesses & Hygiene v4 Self-Audit -/
 
 private theorem smoke_standard_pool_lifecycle :
@@ -1737,11 +2343,38 @@ private theorem smoke_standard_pool_lifecycle :
     m1 = 100 ∧ 100 ≤ out ∧ out ≤ 150 := by
   decide
 
-private theorem smoke_exit_receipt_lifecycle :
-    let r0 := ExitReceipt.empty.onDeposit 50 10
-    (r0.inv ∧
-     ((r0.onRequestExit 30 12).bind (fun r1 => r1.onExecuteExit 5 20 12)) = none) := by
-  refine ⟨ExitReceipt.onDeposit_inv _ 50 10 ExitReceipt.empty_inv, by decide⟩
+private theorem smoke_safeOffset_inflation_zero_profit :
+    let cfg : PoolConfig := ⟨3, 2⟩
+    let seed := 5; let don := 4; let victim := 2
+    let attSh := mintShares cfg seed 0 0
+    let vicSh := mintShares cfg victim attSh (seed + don)
+    let attOut := redeemAssets cfg attSh (attSh + vicSh) (seed + don + victim)
+    cfg.SafeOffset ∧ attOut ≤ seed + don := by
+  refine ⟨⟨by decide, by decide, by decide⟩, by decide⟩
+
+private theorem smoke_exit_receipt_and_cap_lifecycle :
+    ∃ r0 r1 r2 r3 p1 p2,
+      ExitReceipt.empty.onDeposit 3 10 = some r0 ∧
+      r0.onRequestExit 3 300 20 = some r1 ∧
+      r1.onExecuteExitCapped PoolConfig.standard 1 2 3 1000 21 = some (r2, p1) ∧
+      r2.onExecuteExitCapped PoolConfig.standard 1 1 1 800 22 = some (r3, p2) ∧
+      r1.inv ∧ r3.inv ∧ p1 = 200 ∧ p2 = 100 ∧ p1 + p2 = 300 ∧
+      r1.onDeposit 0 80 = none ∧ r1.onDeposit 5 80 = none ∧
+      r0.onRequestExit 1 0 5 = none ∧ r1.onExecuteExit 5 2 20 = none := by
+  refine ⟨_, _, _, _, 200, 100, rfl, rfl, rfl, rfl, ?_⟩
+  refine ⟨⟨by decide, by decide, by decide, by decide, by decide, by decide⟩,
+    ⟨by decide, by decide, by decide, by decide, by decide, by decide⟩,
+    rfl, rfl, rfl, by decide, by decide, by decide, by decide⟩
+
+private theorem smoke_u64_cooldown_wrap_rejected (s : SvmState) :
+    let req : UInt64 := 0xFFFFFFFFFFFFFFFF - 4
+    let delay : UInt64 := 10
+    let cur : UInt64 := 5
+    (req + delay <= cur) = true ∧
+    requireCooldownElapsed64 req delay cur Err.invalidArgument s =
+      .err Err.arithmeticOverflow s := by
+  refine ⟨by decide, ?_⟩
+  exact requireCooldownElapsed64_rejects_wrap _ _ _ _ s (by decide)
 
 end LeanSVM.Verify.SharePoolMath
 

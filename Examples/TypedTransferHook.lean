@@ -9,6 +9,7 @@ import LeanSVM.Verify.TypedStruct
 import LeanSVM.Verify.TypedIx
 import LeanSVM.Verify.Token2022Specs
 import LeanSVM.Verify.SplTransferAuto
+import LeanSVM.Verify.CpiInvokeAuto
 import LeanSVM.Verify.FrameAuto
 import LeanSVM.Verify.MathAuto
 
@@ -178,6 +179,26 @@ theorem executeGuards_sound {source : AccountView} {s s' : SvmState}
   · exact absurd long (by rw [b]; decide)
   · exact absurd long (by rw [b]; decide)
   · exact absent
+
+open CpiInvokeAuto MathSpecs in
+/-- With the three validation seed descriptors installed by `initializeConfig`, a successful Allocate
+for a non-transaction-signer validation account certifies the exact mint-specific PDA and requested size. -/
+theorem validation_allocate_cpi {s t : SvmState} {system validation mint : AccountView} {seeds tag bump : Ptr}
+    (room : StackRoom s 144) (header : AccountHeader validation)
+    (ns : s.mem (validation + ABI.accIsSignerOffset) = 0)
+    (table : SeedTable s seeds [⟨tag, 19⟩, ⟨mint.keyPtr, 32⟩, ⟨bump, 1⟩])
+    (label : s.readBytes tag 19 = "extra-account-metas".toUTF8.data.toList)
+    (run : systemAllocateWithSeeds system validation HookConfig.size seeds 3 s = .ok () t) :
+    let buf := s.stackSp - 144
+    let call : CpiCallArgs := ⟨buf, buf + 56, 1, buf + 128, 1⟩
+    pdaDerive ("extra-account-metas".toUTF8.data.toList ++ pubkeyToBytes (accKey s mint) ++ [s.readU8 bump])
+      s.callerProgramId = pubkeyToBytes (accKey s validation) ∧
+      ∃ u, t.cpiTrace = s.cpiTrace ++ [call.inv u] ∧ u.readU32 (call.inv u).dataPtr = 8 ∧
+        u.readU64 ((call.inv u).dataPtr + 4) = HookConfig.size := by
+  obtain ⟨pda, u, trace, _, _, op, size⟩ := allocateWithSeeds_pda_spec room header ns table rfl run
+  change pdaDerive (s.readBytes tag 19 ++ seedBytes s [⟨mint.keyPtr, 32⟩, ⟨bump, 1⟩]) _ = _ at pda
+  rw [label, seedBytes_key_bump, ← List.append_assoc] at pda
+  exact ⟨pda, u, trace, op, size⟩
 
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedTransferHook.")
