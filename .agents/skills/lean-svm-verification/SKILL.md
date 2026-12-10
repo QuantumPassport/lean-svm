@@ -388,3 +388,5 @@ lake env lean -Dprofiler=true MyProtocol/T1Conservation.lean
 lake exe lean-svm certify MyProtocol MyProtocol.entrypoint
 lake exe lean-svm build MyProtocol MyProtocol.entrypoint -o target/my_protocol.so --certify
 ```
+
+- **§38 Share-Pool & Delayed-Exit Math (`LeanSVM.Verify.SharePoolMath`):** [references/share-pool-math.md](references/share-pool-math.md) — virtual-offset ERC-4626 pricing, directed rounding, donation locks, interleaved `SharePoolTrace` cash floors, and `ExitReceipt` cooldown invariants.

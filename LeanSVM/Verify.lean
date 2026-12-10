@@ -55,3 +55,4 @@ import LeanSVM.Verify.DispatchAuto
 import LeanSVM.Verify.SplTransferAuto
 import LeanSVM.Verify.AccountFrameAuto
 import LeanSVM.Verify.TxCommitAuto
+import LeanSVM.Verify.SharePoolMath
