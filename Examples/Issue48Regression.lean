@@ -18,23 +18,36 @@
      `probeCpyAdjLeak`, `probeAutoAdjLeak`), and (F, Grok R45 F1) a frame pointer stored at a
      dynamic offset that reaches the CALLER's frame (`probeCrossFrame`), also relayed through a
      nested helper's parameter (`probeCrossRelay`); exact or rejected when auto-outlined
-     (`probeAutoCrossFrame`).
+     (`probeAutoCrossFrame`). (G, Grok R52 `Cx65`) ANY load/store/`storeImm`/syscall buffer
+     through a stack pointer must stay provably inside its `stackAlloc` buffer, whatever the
+     value (`probeCursorClobber`, `probeCursorReg`, `probeFrameClobber`, `probeFrameRead`,
+     `probeScalarRelay`, `probeMemsetClobber`, `probeMemcpyRead`, `probeStaticAbove`,
+     `probeUnboundedStackIdx`, a caller buffer accessed by a helper at an unbounded offset:
+     `probeEntryBufPoke`, `probeHelperBufPoke`; at the entrypoint, provably out-of-buffer offsets:
+     `probeBranchLayout`, `probeAcrossCall`); bounded-reach escape `probeReachLeak` (vs
+     `ctrlReachSafe`) and inline retry under a caller guard (`ctrlGuardedFill`). (H) Uninitialized
+     reads of a reused outlined frame see `SolanaM`'s fresh zeros (`probeReadUninit`,
+     `probeUninitViaCallee`, `probeUninitBelow`, `probeUninitMemcpy`, `probeUninitHash`).
   3. [LOW-MEDIUM] Silent deletion of `.err` recovery branches on trapping hardware syscalls
      (`probeSysShaCatch`, `probeSysGetClockCatch`, `probeSysMemcpyCatch`, `probeHelperCatch`,
      `probeArgCatch`), also behind an identity `SvmStep` wrapper (Grok R45 F2: `probeLaunder`,
      `probeLaunderInline`, `probeLaunderBox`, `probeLaunderDeep`) or inside an `.ok` payload
      (`probeOkPayloadBox`, `probeOkPayloadNested`).
   4. [MEDIUM] Statement hygiene v4 sees `False`/`True` through plain definitions (Grok R45 F3:
-     `HygProbe.hiddenFalseAnte`, `HygProbe.hiddenProofEx`, `HygProbe.hiddenTrue`).
+     `HygProbe.hiddenFalseAnte`, `HygProbe.hiddenProofEx`, `HygProbe.hiddenTrue`); v5 also sees
+     compound and `@[irreducible]` stand-ins and `δ`-tautologies (Grok R52 F2-F4:
+     `HygProbe.notTrueAnte`, `andFalseAnte`, `piFalseAnte`, `badEqAnte`, `truOrConcl`, `idPtoP`,
+     `pToIdP`, `iffRefl`, `irrAnte`, `nestedFal`).
 
   Positive controls check that legitimate patterns still compile with exact semantics:
   tail-recursive loops calling non-recursive helpers, `@[noinline]` helpers building
   pointer-holding scratch structures in their own frame (CPI/`sol_sha256` descriptor style),
   scalar writes through caller out-pointers, and standard `do`-notation syscall error
-  propagation (including the `SolanaM.runEntry` entrypoint shape), dynamic-index scalar
-  stores into a helper's own stack array, an identity `SvmStep` wrapper around a
-  propagated syscall result, and user-level `.err` recovery downstream of a trapping syscall's
-  scalar `.ok` result.
+  propagation (including the `SolanaM.runEntry` entrypoint shape), BOUNDED dynamic-index
+  scalar stores into a helper's own stack array, a guard-bounded (`require (n ≤ 16)`) syscall
+  length, an account-memory dynamic index, a callee that writes a buffer before the caller reads
+  it, an identity `SvmStep` wrapper around a propagated syscall result, and user-level `.err`
+  recovery downstream of a trapping syscall's scalar `.ok` result.
 -/
 import LeanSVM
 import LeanSVM.Verify.Hygiene
@@ -426,6 +439,373 @@ def probeOkPayloadNested (_input : Ptr) : SolanaM Unit := fun s =>
     | .ok _ s' => .err 7 s'
     | .err _ s' => .ok () s'
 
+/-! ### 2G. Frame accesses must stay inside their `stackAlloc` buffer (Grok R52 `Cx65`)
+
+`SolanaM` lays every `stackAlloc` out on ONE descending cursor; sBPF gives every outlined call a
+fresh frame at the caller's `r10 + 4096`. A dynamic offset `x ± k` therefore reaches a caller slot
+for `k = 16` in `SolanaM` but for `k = 4096` in sBPF, whatever the stored or loaded value is. Each
+probe reads `k` from the input, so the offset is not a foldable immediate. -/
+
+@[noinline] def cursorClobber (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 (x + k) 0 42
+  storeU64 sink 0 1
+
+def probeCursorClobber (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  cursorClobber sink k
+  let v ← loadU64 slot 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- Same address, register-valued store (`k + 7`), so it is not folded into `storeImm`. -/
+@[noinline] def cursorReg (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  let w := k + 7
+  storeU64 (x + k) 0 w
+  storeU64 sink 0 1
+
+def probeCursorReg (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  cursorReg sink k
+  let v ← loadU64 slot 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+@[noinline] def frameClobber (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 (x - k) 0 42
+  storeU64 sink 0 1
+
+def probeFrameClobber (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  frameClobber sink k
+  let v ← loadU64 slot 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- A LOAD through `x - k` observes the caller's slot. -/
+@[noinline] def frameRead (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 sink 0 1
+  let v ← loadU64 (x - k) 0
+  if v == 99 then SolanaM.fail 77 else pure ()
+
+def probeFrameRead (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 99
+  let sink ← stackAlloc 8
+  frameRead sink k
+
+/-- Two-level relay of a scalar store (`k = 8192`). -/
+@[noinline] def relayScalarInner (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let z ← stackAlloc 8
+  storeU64 (z - k) 0 42
+  storeU64 sink 0 1
+
+@[noinline] def relayScalarOuter (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let _x ← stackAlloc 8
+  relayScalarInner sink k
+
+def probeScalarRelay (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  relayScalarOuter sink k
+  let v ← loadU64 slot 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- Syscall buffers count too: `sol_memset_` through `x - k`. -/
+@[noinline] def memsetClobber (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  memset (x - k) 42 8
+  storeU64 sink 0 1
+
+def probeMemsetClobber (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  memsetClobber sink k
+  let v ← loadU64 slot 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- `sol_memcpy_` reading through `x - k`. -/
+@[noinline] def memcpyRead (sink : Ptr) (k : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  memcpy sink (x - k) 8
+
+def probeMemcpyRead (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 99
+  let sink ← stackAlloc 8
+  storeU64 sink 0 0
+  memcpyRead sink k
+  let v ← loadU64 sink 0
+  if v == 99 then SolanaM.fail 77 else pure ()
+
+/-- A constant offset past the buffer is out of bounds too (`x + 16` of an 8-byte buffer). -/
+@[noinline] def staticAbove (sink : Ptr) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 16 42
+  storeU64 sink 0 1
+
+def probeStaticAbove (_input : Ptr) : SolanaM Unit := do
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let sink ← stackAlloc 8
+  staticAbove sink
+  let v ← loadU64 slot 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- Unbounded stack index: rejected (`n * 8` may leave `buf`). -/
+@[noinline] def unboundedStackIdx (n : UInt64) : SolanaM UInt64 := do
+  let buf ← stackAlloc 64
+  storeU64 (buf + n * 8) 0 1
+  loadU64 buf 0
+
+def probeUnboundedStackIdx (input : Ptr) : SolanaM Unit := do
+  let n ← loadU64 input 0
+  let v ← unboundedStackIdx n
+  if v == 0 then pure () else SolanaM.fail 9
+
+/-- Entrypoint: exclusive branches share stack slots, so `d + 8` is `a` in `SolanaM` (else-branch)
+    but the branch's `b` in sBPF. Provably outside `d`'s 8 bytes: rejected even at the entry. -/
+def probeBranchLayout (input : Ptr) : SolanaM Unit := do
+  let c ← loadU64 input 0
+  let a ← stackAlloc 8
+  storeU64 a 0 0
+  if c == 1 then
+    let b ← stackAlloc 8
+    storeU64 b 0 5
+  else pure ()
+  let d ← stackAlloc 8
+  storeU64 d 8 42
+  let v ← loadU64 a 0
+  if v == 42 then SolanaM.fail 77 else pure ()
+
+@[noinline] def touchSlot (sink : Ptr) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  storeU64 x 0 7
+  let y ← loadU64 x 0
+  storeU64 sink 0 y
+
+/-- Entrypoint: an outlined call between two allocations separates them in `SolanaM` only. -/
+def probeAcrossCall (_input : Ptr) : SolanaM Unit := do
+  let a ← stackAlloc 8
+  storeU64 a 0 0
+  touchSlot a
+  let b ← stackAlloc 8
+  storeU64 b 8 42
+  let v ← loadU64 a 0
+  if v == 42 then SolanaM.fail 77 else pure ()
+
+/-- A caller's buffer accessed by a helper at an UNBOUNDED offset (`p + k`): rejected whether the
+    caller is the entrypoint or an outlined helper. -/
+@[noinline] def pokeAt (p : Ptr) (k : UInt64) : SolanaM UInt64 := do
+  let t ← stackAlloc 8
+  storeU64 t 0 1
+  storeU64 (p + k) 0 42
+  loadU64 t 0
+
+def probeEntryBufPoke (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let v ← pokeAt slot k
+  if v == 42 then SolanaM.fail 77 else pure ()
+
+@[noinline] def helperBufPoke (k : UInt64) : SolanaM UInt64 := do
+  let slot ← stackAlloc 8
+  storeU64 slot 0 0
+  let _ ← pokeAt slot k
+  loadU64 slot 0
+
+def probeHelperBufPoke (input : Ptr) : SolanaM Unit := do
+  let k ← loadU64 input 0
+  let v ← helperBufPoke k
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- Inline retry: the auto-outlined loop only knows `i < 16` (128 bytes), but the `@[noinline]`
+    caller's guard keeps `i < n ≤ 4` inside its 32-byte buffer, so it is re-lowered with the loop
+    inlined and certifies. -/
+def fillGuarded (buf : Ptr) (i n : UInt64) : SolanaM Unit := do
+  if _h : i < 16 then
+    if i < n then
+      storeU64 (buf + i * 8) 0 (i + 1)
+      log64 i n 0 0 0
+      fillGuarded buf (i + 1) n
+termination_by (16 - i.toNat)
+decreasing_by
+  have hlt : i.toNat < 16 := UInt64.lt_iff_toNat_lt.mp _h
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hadd : (i + 1).toNat = i.toNat + 1 := by
+    rw [UInt64.toNat_add, h1, Nat.mod_eq_of_lt (by omega)]
+  omega
+
+@[noinline] def guardedFill (n : UInt64) : SolanaM UInt64 := do
+  SolanaM.require (n <= 4) 3
+  let buf ← stackAlloc 32
+  storeU64 buf 0 0
+  fillGuarded buf 0 n
+  fillGuarded buf 0 (n &&& 1)
+  loadU64 buf 0
+
+def ctrlGuardedFill (input : Ptr) : SolanaM Unit := do
+  let n ← loadU64 input 0
+  let v ← guardedFill (n &&& 7)
+  if v == 0 then pure () else SolanaM.fail 9
+
+/-- Bounded reach: `pickWord` only reads `p[0, 16)`, so a frame pointer stored at `b + 8` reaches
+    its result (an escape), but one stored at `b + 16` does not. -/
+@[noinline] def pickWord (p : Ptr) (i : UInt64) : SolanaM UInt64 := loadU64 (p + (i &&& 1) * 8) 0
+
+@[noinline] def reachLeak (c : UInt64) : SolanaM UInt64 := do
+  let b ← stackAlloc 24
+  let x ← stackAlloc 8
+  storeU64 x 0 c
+  storeU64 b 0 c
+  storeU64 b 8 x
+  storeU64 b 16 c
+  pickWord b c
+
+def probeReachLeak (input : Ptr) : SolanaM Unit := do
+  let c ← loadU64 input 0
+  let p ← reachLeak c
+  let v ← loadU64 p 0
+  if v == c + 1 then SolanaM.fail 77 else pure ()
+
+@[noinline] def reachSafe (c : UInt64) : SolanaM UInt64 := do
+  let b ← stackAlloc 24
+  let x ← stackAlloc 8
+  storeU64 x 0 c
+  storeU64 b 0 c
+  storeU64 b 8 (c + 1)
+  storeU64 b 16 x
+  pickWord b c
+
+def ctrlReachSafe (input : Ptr) : SolanaM Unit := do
+  let c ← loadU64 input 0
+  let v ← reachSafe c
+  if v == c || v == c + 1 then pure () else SolanaM.fail 9
+
+/-! ### 2H. Fresh-stack zeros in reused outlined frames (Grok R52 follow-up)
+
+`SolanaM` serves each `stackAlloc` from fresh (zero) stack memory; an sBPF frame is reused by every
+call at its depth. The compiler zero-fills exactly the frame words an outlined helper may read
+before writing them (`uninitZeroWords`), so each probe calls its helper twice and must be exact. -/
+
+@[noinline] def readUninit (c : UInt64) : SolanaM UInt64 := do
+  let x ← stackAlloc 8
+  let v ← loadU64 x 0
+  storeU64 x 0 c
+  pure v
+
+def probeReadUninit (_input : Ptr) : SolanaM Unit := do
+  let a ← readUninit 5
+  let b ← readUninit 6
+  if a + b == 0 then pure () else SolanaM.fail 77
+
+@[noinline] def readThrough (p : Ptr) : SolanaM UInt64 := loadU64 p 0
+@[noinline] def readBelow (p : Ptr) : SolanaM UInt64 := loadU64 (p - 8) 0
+@[noinline] def writeThrough (p : Ptr) (c : UInt64) : SolanaM Unit := storeU64 p 0 c
+
+/-- A callee reads the caller helper's uninitialized buffer. -/
+@[noinline] def uninitViaCallee (c : UInt64) : SolanaM UInt64 := do
+  let x ← stackAlloc 8
+  let v ← readThrough x
+  storeU64 x 0 c
+  pure v
+
+def probeUninitViaCallee (_input : Ptr) : SolanaM Unit := do
+  let a ← uninitViaCallee 5
+  let b ← uninitViaCallee 6
+  if a + b == 0 then pure () else SolanaM.fail 77
+
+/-- A callee reads BELOW the passed pointer. -/
+@[noinline] def uninitBelow (c : UInt64) : SolanaM UInt64 := do
+  let x ← stackAlloc 16
+  let v ← readBelow (x + 8)
+  storeU64 x 0 c
+  storeU64 x 8 c
+  pure v
+
+def probeUninitBelow (_input : Ptr) : SolanaM Unit := do
+  let a ← uninitBelow 5
+  let b ← uninitBelow 6
+  if a + b == 0 then pure () else SolanaM.fail 77
+
+/-- `sol_memcpy_` out of an uninitialized buffer. -/
+@[noinline] def uninitMemcpy (sink : Ptr) (c : UInt64) : SolanaM Unit := do
+  let x ← stackAlloc 8
+  memcpy sink x 8
+  storeU64 x 0 c
+
+def probeUninitMemcpy (_input : Ptr) : SolanaM Unit := do
+  let sink ← stackAlloc 8
+  uninitMemcpy sink 5
+  uninitMemcpy sink 6
+  let v ← loadU64 sink 0
+  if v == 0 then pure () else SolanaM.fail 77
+
+/-- `sol_sha256` over a descriptor whose slice is only written after hashing. -/
+@[noinline] def uninitHash (c : UInt64) : SolanaM UInt64 := do
+  let data ← stackAlloc 16
+  let desc ← stackAlloc 16
+  storeU64 desc 0 data
+  storeU64 desc 8 16
+  let out ← stackAlloc 32
+  let _ ← sha256 desc 1 out
+  storeU64 data 0 c
+  storeU64 data 8 c
+  loadU64 out 0
+
+def probeUninitHash (_input : Ptr) : SolanaM Unit := do
+  let a ← uninitHash 5
+  let b ← uninitHash 6
+  if a == b then pure () else SolanaM.fail 77
+
+/-- A callee that writes the buffer first (`mustWrites`): exact, and no zero-fill is needed. -/
+@[noinline] def writtenByCallee (c : UInt64) : SolanaM UInt64 := do
+  let x ← stackAlloc 8
+  writeThrough x c
+  loadU64 x 0
+
+def ctrlWrittenByCallee (_input : Ptr) : SolanaM Unit := do
+  let a ← writtenByCallee 5
+  let b ← writtenByCallee 6
+  if a + b == 11 then pure () else SolanaM.fail 77
+
+/-- Guard-bounded length (`require (n ≤ 16)`): provably inside the buffer, stays outlined. -/
+@[noinline] def guardedLen (n : UInt64) : SolanaM UInt64 := do
+  SolanaM.require (n <= 16) 3
+  let buf ← stackAlloc 128
+  memset buf 7 (n * 8)
+  loadU64 buf 0
+
+def ctrlGuardedLen (input : Ptr) : SolanaM Unit := do
+  let n ← loadU64 input 0
+  let v ← guardedLen (n &&& 31)
+  if v == 0 then pure () else SolanaM.fail 9
+
+/-- Account-memory dynamic index (not a stack pointer): stays outlined. -/
+@[noinline] def accountIdx (p : Ptr) (n : UInt64) : SolanaM UInt64 := do
+  loadU64 (p + n * 8) 0
+
+def ctrlAccountIdx (input : Ptr) : SolanaM Unit := do
+  let n ← loadU64 input 0
+  let v ← accountIdx input (n &&& 1)
+  if v == 77 then SolanaM.fail 9 else pure ()
+
 /-! ### Positive controls -/
 
 /-- Non-recursive helper inlined in NON-tail position inside a tail-recursive loop. -/
@@ -498,8 +878,9 @@ def ctrlInner (input : Ptr) : SolanaM Unit := do
 def ctrlRunEntry (input : Ptr) (s : SvmState) : UInt64 × SvmState :=
   SolanaM.runEntry (ctrlInner input) s
 
-/-- `@[noinline]` helper storing SCALARS at a dynamic index into its own stack array: must stay
-    outlined and exact (only frame POINTERS at non-exact offsets are escapes). -/
+/-- `@[noinline]` helper storing SCALARS at a dynamic but BOUNDED index into its own stack array:
+    `(n &&& 1) * 8 ∈ [0, 8]`, so the interval analysis proves every access inside `buf` (Grok R52);
+    must stay outlined and exact. An unbounded index is rejected (`unboundedStackIdx`). -/
 @[noinline] def dynIndexArray (n : UInt64) : SolanaM UInt64 := do
   let buf ← stackAlloc 64
   storeU64 buf 0 0
@@ -555,6 +936,38 @@ theorem hiddenProofEx : ∃ _h : Tru, (1 : Nat) = 1 := ⟨trivial, rfl⟩
 
 theorem hiddenTrue (n : Nat) (_h : n = 0) : Tru := trivial
 
+/-! Grok R52 F2-F4: compound shapes, `@[irreducible]` definitions, and tautologies up to `δ`. -/
+
+def Fal2 : Prop := Fal
+def FalNot : Prop := ¬ True
+def FalAnd : Prop := False ∧ False
+def FalAndL : Prop := False ∧ (1 : Nat) = 1
+def FalAndR : Prop := (2 : Nat) = 2 ∧ False
+def FalPi : Prop := ∀ _ : Unit, False
+def BadEq : Prop := (1 : Nat) = 0
+def TruOr : Prop := True ∨ False
+def IdP (p : Prop) : Prop := p
+@[irreducible] def FalIrr : Prop := False
+
+theorem nestedFal : Fal2 → (1 : Nat) = 2 := fun h => False.elim h
+theorem notTrueAnte : FalNot → (1 : Nat) = 2 := fun h => False.elim (h trivial)
+theorem andFalseAnte : FalAnd → (1 : Nat) = 2 := fun h => False.elim h.1
+theorem andFalseLAnte : FalAndL → (1 : Nat) = 2 := fun h => False.elim h.1
+theorem andFalseRAnte : FalAndR → (1 : Nat) = 2 := fun h => False.elim h.2
+theorem piFalseAnte : FalPi → (1 : Nat) = 2 := fun h => False.elim (h ())
+theorem badEqAnte : BadEq → (2 : Nat) = 3 := by
+  intro h
+  unfold BadEq at h
+  exact absurd h (by decide)
+theorem truOrConcl (n : Nat) (_h : n = 0) : TruOr := Or.inl trivial
+theorem idPtoP (p : Prop) : IdP p → p := fun h => h
+theorem pToIdP (p : Prop) : p → IdP p := fun h => h
+theorem iffRefl (p : Prop) : p ↔ p := Iff.rfl
+theorem irrAnte : FalIrr → (1 : Nat) = 2 := by
+  intro h
+  unfold FalIrr at h
+  exact False.elim h
+
 end HygProbe
 
 namespace HygCtrl
@@ -564,6 +977,19 @@ theorem negViaDef : (1 : Nat) = 0 → HygProbe.Fal := fun h => absurd h (by deci
 
 /-- A genuine open precondition. -/
 theorem realPin (n : Nat) (h : n = 0) : n + 1 = 1 := by omega
+
+/-- A negated OPEN hypothesis is a real precondition (`∀ _, False`-style only when closed). -/
+theorem negHyp (n : Nat) (h : ¬ n = 0) : n ≥ 1 := by omega
+
+/-- Base-case lemma of a predicate at a degenerate argument (only CLOSED parts are unfolded). -/
+def Avoids (n : Nat) (W : Nat → Prop) : Prop := ∀ i, i < n → W i → False
+
+theorem avoidsNone (n : Nat) : Avoids n (fun _ => False) := fun _ _ h => h
+
+/-- Definitional elimination lemma (`P → P` up to `δ` is only flagged for a bare variable). -/
+def Wrapped (n : Nat) : Prop := n = 0 ∨ n = 1
+
+theorem wrapped_elim (n : Nat) (h : Wrapped n) : n = 0 ∨ n = 1 := h
 
 end HygCtrl
 
@@ -663,6 +1089,29 @@ run_cmd do
   expectReject env ``probeLaunderDeep "unsupported recovery from a hardware syscall error"
   expectReject env ``probeOkPayloadBox "unsupported recovery from a hardware syscall error"
   expectReject env ``probeOkPayloadNested "unsupported recovery from a hardware syscall error"
+  -- Grok R52 `Cx65`: scalar loads/stores/`storeImm`/syscall buffers at dynamic or out-of-buffer
+  -- stack offsets (direct and relayed), and an unbounded stack index.
+  for nm in [``probeCursorClobber, ``probeCursorReg, ``probeFrameClobber, ``probeFrameRead,
+      ``probeScalarRelay, ``probeMemsetClobber, ``probeMemcpyRead, ``probeStaticAbove,
+      ``probeUnboundedStackIdx, ``probeBranchLayout, ``probeAcrossCall, ``probeEntryBufPoke,
+      ``probeHelperBufPoke, ``probeReachLeak] do
+    expectReject env nm "stackAlloc-derived pointer"
+  -- Fresh-stack zeros: uninitialized reads in reused outlined frames are exact.
+  expectExact env ``probeReadUninit probeReadUninit
+  expectExact env ``probeUninitViaCallee probeUninitViaCallee
+  expectExact env ``probeUninitBelow probeUninitBelow
+  expectExact env ``probeUninitMemcpy probeUninitMemcpy
+  expectExact env ``probeUninitHash probeUninitHash
+  expectExact env ``ctrlWrittenByCallee ctrlWrittenByCallee
+  expectExact env ``ctrlGuardedLen ctrlGuardedLen
+  expectExact env ``ctrlAccountIdx ctrlAccountIdx
+  expectExact env ``ctrlGuardedFill ctrlGuardedFill
+  expectExact env ``ctrlReachSafe ctrlReachSafe
+  for nm in [``ctrlGuardedLen, ``ctrlAccountIdx, ``probeReadUninit, ``ctrlGuardedFill, ``ctrlReachSafe] do
+    match compileEntrypointCertified env nm with
+    | .ok res =>
+      unless res.helperCount ≥ 1 do throwError s!"Grok R52 REGRESSION: `{nm}`'s helper was not outlined"
+    | .error e => throwError s!"Grok R52 REGRESSION: `{nm}`: {e}"
   -- Positive controls.
   expectExact env ``ctrlLoopNonTailHelper ctrlLoopNonTailHelper
   expectExact env ``ctrlFrameLocalDescriptor ctrlFrameLocalDescriptor
@@ -690,8 +1139,8 @@ run_cmd do
       throwError "Grok R45 F1 REGRESSION: `dynIndexArray` (@[noinline]) was not outlined"
   | .error e => throwError s!"Grok R45 F1 REGRESSION: `ctrlDynIndexArray`: {e}"
 
--- Grok R45 F3: the audit must reject EVERY `HygProbe` theorem (for the expected reason) and
--- accept the `HygCtrl` theorems.
+-- Grok R45 F3 / R52 F2-F4: the audit must reject EVERY `HygProbe` theorem (for the expected
+-- reason) and accept the `HygCtrl` theorems.
 run_cmd liftTermElabM do
   let msg ← try
       LeanSVM.Verify.Hygiene.auditNamespace "Examples.Issue48Regression.HygProbe."
@@ -700,7 +1149,12 @@ run_cmd liftTermElabM do
   let some msg := msg
     | throwError "Grok R45 F3 REGRESSION: Hygiene accepted the `HygProbe` vacuous theorems"
   for (thm, why) in [("hiddenFalseAnte", "`False` antecedent"), ("hiddenProofEx", "UNUSED existential"),
-      ("hiddenTrue", "conclusion is `True`")] do
+      ("hiddenTrue", "conclusion is `True`"), ("nestedFal", "`False` antecedent"),
+      ("notTrueAnte", "is trivially false"), ("andFalseAnte", "is trivially false"),
+      ("andFalseLAnte", "is trivially false"), ("andFalseRAnte", "is trivially false"),
+      ("piFalseAnte", "is trivially false"), ("badEqAnte", "is trivially false"),
+      ("truOrConcl", "is trivially true"), ("idPtoP", "`P → P`"), ("pToIdP", "`P → P`"),
+      ("iffRefl", "is trivially true"), ("irrAnte", "`False` antecedent")] do
     unless (msg.splitOn "\n").any (fun l => mentions l s!"HygProbe.{thm}: " && mentions l why) do
       throwError s!"Grok R45 F3 REGRESSION: Hygiene did not flag `HygProbe.{thm}` ({why}):\n{msg}"
   LeanSVM.Verify.Hygiene.auditNamespace "Examples.Issue48Regression.HygCtrl."

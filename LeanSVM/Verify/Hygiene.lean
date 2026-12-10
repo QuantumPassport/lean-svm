@@ -7,7 +7,9 @@
        or closed refutable antecedent, a `True` conclusion, or a conclusion repeating one of its
        own hypotheses, `P → P`), and any proof existential `∃ h : P, Q` whose closed domain and
        body are both trivially true (v4; `False`/`True` are also recognized behind transparent
-       definitions, e.g. `def Fal : Prop := False`), AND verifies strictly standard axioms
+       definitions, e.g. `def Fal : Prop := False`; v5: compound trivially false/true shapes
+       `¬ True`, `False ∧ _`, `∀ _ : Unit, False`, `True ∨ _`, `p ↔ p`, `IdP p → p`, also behind
+       `@[irreducible]` definitions), AND verifies strictly standard axioms
        `[propext, Classical.choice, Quot.sound]`.
     2. `checkRecordLinkage` / `auditRecordLinkage` / `auditRecordLinkageMulti`:
        inspects a witness-record structure `S` and one or more validator predicates/theorems,
@@ -76,17 +78,87 @@ private def autoCloses (goalTy : Expr) : MetaM Bool := do
     if viaSimp then return true
     tryCatchRuntimeEx (omegaCloses goalTy) (fun _ => return false)
 
-/-- `e` is (syntactically, or after unfolding transparent definitions with a default-transparency
-    `whnf`) the constant `c`, so `def Fal : Prop := False` / `def Tru : Prop := True` are seen
-    through (Grok R45 F3). The `whnf` is heartbeat-bounded; a timeout/failure means "no". -/
-private def isPropConst (e : Expr) (c : Name) : MetaM Bool := do
-  if e.consumeMData.isConstOf c then return true
+/-- Head-normalize a proposition for the vacuity checks: `whnf` with ALL transparency, so plain
+    AND `@[irreducible]` definitions are seen through (Grok R52 F2: `def FalNot := ¬ True`,
+    `@[irreducible] def FalIrr := False`). Heartbeat-bounded; on timeout/failure the input. -/
+private def whnfProp (e : Expr) : MetaM Expr := do
   let hb ← IO.getNumHeartbeats
   withTheReader Core.Context
       (fun ctx => { ctx with initHeartbeats := hb, maxHeartbeats := 2000 * 1000 }) do
     tryCatchRuntimeEx
-      (return (← withTransparency .default (whnf e)).consumeMData.isConstOf c)
+      (return (← withTransparency .all (whnf e)).consumeMData)
+      (fun _ => return e.consumeMData)
+
+/-- `e` is (syntactically, or after head-normalizing through every definition, `whnfProp`) the
+    constant `c`, so `def Fal : Prop := False` / `def Tru : Prop := True` are seen through. -/
+private def isPropConst (e : Expr) (c : Name) : MetaM Bool := do
+  if e.consumeMData.isConstOf c then return true
+  return (← whnfProp e).isConstOf c
+
+/-- `A` (a type, not a proposition) has a `Nonempty` instance (heartbeat-bounded). -/
+private def typeInhabited (a : Expr) : MetaM Bool := do
+  let hb ← IO.getNumHeartbeats
+  withTheReader Core.Context
+      (fun ctx => { ctx with initHeartbeats := hb, maxHeartbeats := 2000 * 1000 }) do
+    tryCatchRuntimeEx
+      (do
+        let .sort u ← whnf (← inferType a) | return false
+        return (← synthInstance? (mkApp (.const ``Nonempty [u]) a)).isSome)
       (fun _ => return false)
+
+/-- Trivial truth value of a proposition, its closed parts seen through every definition
+    (`whnfProp`, v5, Grok R52 F2/F4): `some false` for `False`, `¬ True`, `False ∧ _`, `_ ∧ False`, `False ∨ False`,
+    `∀ x : A, False` with `A` inhabited (or trivially true), and (only with `closedEq`, i.e. for
+    antecedents) a closed equation refutable by `simp`/`omega`, e.g. `(1 : Nat) = 0`; `some true`
+    for `True`, `True ∨ _`, `True ∧ True`, `p ↔ p`, `_ → True`, `False → _` (and, only with
+    `closedEq`, `a = a`); `none` otherwise. The depth is bounded by `fuel`. -/
+private partial def propTruth (e : Expr) (closedEq : Bool) (fuel : Nat := 8) : MetaM (Option Bool) := do
+  if fuel == 0 then return none
+  -- Only CLOSED sub-propositions are seen through definitions: an open one is classified by its
+  -- own connectives, since a predicate applied to degenerate arguments (a base-case lemma such as
+  -- `Avoids p len (fun _ => False)`) is legitimate, not vacuous.
+  let e := e.consumeMData
+  let e ← if e.hasFVar || e.hasMVar then pure e else whnfProp e
+  if e.isConstOf ``False then return some false
+  if e.isConstOf ``True then return some true
+  match e with
+  | .app (.const ``Not _) p => return (← propTruth p closedEq (fuel - 1)).map (!·)
+  | .app (.app (.const ``And _) p) q =>
+    let tp ← propTruth p closedEq (fuel - 1)
+    if tp == some false then return some false
+    let tq ← propTruth q closedEq (fuel - 1)
+    if tq == some false then return some false
+    return if tp == some true && tq == some true then some true else none
+  | .app (.app (.const ``Or _) p) q =>
+    let tp ← propTruth p closedEq (fuel - 1)
+    if tp == some true then return some true
+    let tq ← propTruth q closedEq (fuel - 1)
+    if tq == some true then return some true
+    return if tp == some false && tq == some false then some false else none
+  | .app (.app (.const ``Iff _) p) q =>
+    if p.consumeMData == q.consumeMData then return some true
+    match ← propTruth p closedEq (fuel - 1), ← propTruth q closedEq (fuel - 1) with
+    | some a, some b => return some (a == b)
+    | _, _ => return none
+  | .app (.app (.app (.const ``Eq _) _) lhs) rhs =>
+    -- Equations only count inside antecedents: compiler-generated theorems (`congr_simp`,
+    -- `DecidableEq` proofs) legitimately conclude `a = a`.
+    if !closedEq then return none
+    if lhs.consumeMData == rhs.consumeMData then return some true
+    if !e.hasFVar && !e.hasMVar && (← autoCloses (mkApp (.const ``Not []) e)) then return some false
+    return none
+  | .forallE n dom body bi =>
+    let domIsProp ← isProp dom
+    let td ← if domIsProp then propTruth dom closedEq (fuel - 1) else pure none
+    if td == some false then return some true
+    withLocalDecl n bi dom fun x => do
+      let tb ← propTruth (body.instantiate1 x) closedEq (fuel - 1)
+      if tb == some true then return some true
+      if tb == some false then
+        if td == some true then return some false
+        if !domIsProp && (← typeInhabited dom) then return some false
+      return none
+  | _ => return none
 
 /-- `∀ fv, atom` is closed by `simp` or `omega`: the relation is tautological/degenerate in the
     witness (`x = x`, `0 * x = 0`, `x ≤ x`, `x % 2 < 2`, ...) and so never pins `fv` down. -/
@@ -227,11 +299,14 @@ private partial def scanExpr (thmName : Name) (e : Expr) (fuel : Nat := 8)
     else
       return #[]
 
-/-- Statement-level vacuity (v4): walk the leading `∀`/`→` telescope of a theorem statement and
-    flag (1) a `False` antecedent, (2) a closed antecedent refutable by `simp`/`omega` (unless the
-    statement is a negation, i.e. concludes `False`), (3) a `True` conclusion, and (4) a
-    conclusion syntactically repeating one of its own Prop hypotheses (`P → P`). `False`/`True`
-    are recognized through transparent definitions (`isPropConst`). -/
+/-- Statement-level vacuity (v5): walk the leading `∀`/`→` telescope of a theorem statement and
+    flag (1) a `False` antecedent, (2) a trivially false antecedent (`propTruth`: `¬ True`,
+    `False ∧ _`, `∀ _ : Unit, False`, a closed refutable equation, …) or any closed antecedent
+    refutable by `simp`/`omega` (both unless the statement is a negation, i.e. concludes
+    `False`), (3) a trivially true conclusion (`True`, `True ∨ _`, `p ↔ p`, …), and (4) a
+    conclusion repeating one of its own Prop hypotheses (`P → P`), also up to head-normalizing
+    both through definitions when they are a bare proposition variable (`IdP p → p`). Every
+    check sees through plain and `@[irreducible]` definitions (`whnfProp`). -/
 private partial def vacuityIssues (thmName : Name) (e : Expr) : MetaM (Array String) := do
   let rec go (e : Expr) (hyps : Array Expr) : MetaM (Array String) := do
     match e with
@@ -242,17 +317,30 @@ private partial def vacuityIssues (thmName : Name) (e : Expr) : MetaM (Array Str
         go (body.instantiate1 x) (if isPropDom then hyps.push dom else hyps)
     | concl =>
       let mut warns : Array String := #[]
-      let concludesFalse ← isPropConst concl ``False
+      let concludesFalse := (← isPropConst concl ``False) || (← propTruth concl false) == some false
       for h in hyps do
         if ← isPropConst h ``False then
           warns := warns.push s!"{thmName}: VACUOUS statement (`False` antecedent)"
-        else if !concludesFalse && !h.hasFVar && !h.hasMVar &&
-            (← autoCloses (mkApp (.const ``Not []) h)) then
+        else if concludesFalse then
+          pure ()
+        else if (← propTruth h true) == some false then
+          warns := warns.push s!"{thmName}: VACUOUS statement (antecedent `{← ppExpr h}` is trivially false)"
+        else if !h.hasFVar && !h.hasMVar && (← autoCloses (mkApp (.const ``Not []) h)) then
           warns := warns.push s!"{thmName}: VACUOUS statement (closed antecedent `{h}` is refutable)"
       if ← isPropConst concl ``True then
         warns := warns.push s!"{thmName}: TRIVIAL statement (conclusion is `True`)"
-      else if hyps.any (·.consumeMData == concl.consumeMData) then
-        warns := warns.push s!"{thmName}: TAUTOLOGICAL statement (conclusion repeats a hypothesis, `P → P`)"
+      else if (← propTruth concl false) == some true then
+        warns := warns.push s!"{thmName}: TRIVIAL statement (conclusion `{← ppExpr concl}` is trivially true)"
+      else
+        -- Up to definitions, only a bare proposition VARIABLE counts (`IdP p → p`): definitional
+        -- intro/elim lemmas (`(h : MemBelowSpOr a b W) : memEqOutside …`) are legitimate API.
+        let cw ← whnfProp concl
+        let mut taut := false
+        for h in hyps do
+          if !taut && (h.consumeMData == concl.consumeMData || (cw.isFVar && (← whnfProp h) == cw)) then
+            taut := true
+        if taut then
+          warns := warns.push s!"{thmName}: TAUTOLOGICAL statement (conclusion repeats a hypothesis, `P → P`)"
       return warns
   go e #[]
 
