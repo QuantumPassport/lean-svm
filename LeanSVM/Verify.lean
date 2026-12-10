@@ -58,3 +58,4 @@ import LeanSVM.Verify.TxCommitAuto
 import LeanSVM.Verify.SharePoolMath
 import LeanSVM.Verify.HandlerStepAuto
 import LeanSVM.Verify.TypedArrayAuto
+import LeanSVM.Verify.ConstructiveChainAuto

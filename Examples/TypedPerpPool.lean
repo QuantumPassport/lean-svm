@@ -577,6 +577,141 @@ theorem processOpenSlot_account_frame {pp idx ua va : Ptr} {side : UInt8} {qty m
     frame.unchanged_at hRegions (i := 3) (by simp) (by svm_wall_sub) hvV hHi
   exact ⟨frame, (hU.readU64 hvU (by decide)).symm, (hV.readU64 hvV (by decide)).symm⟩
 
+/-! ### Constructive Multi-Transaction Agave Trace (`ConstructiveChainAuto`) -/
+
+namespace ChainShowcase
+
+open ConstructiveChainAuto TxCommitFrame
+
+/-- The six `PoolAccs` metas: signer, pool, the two token accounts, mint and the token program. -/
+def poolMetas (user pool userAta vaultAta mint : Pubkey) : List TxAccMeta :=
+  [⟨user, false⟩, ⟨pool, true⟩, ⟨userAta, true⟩, ⟨vaultAta, true⟩, ⟨mint, false⟩,
+    ⟨splTokenProgId, false⟩]
+
+variable {c : Chain} {user pool userAta vaultAta mint pid : Pubkey} {ix : ByteArray}
+
+local notation "M" => poolMetas user pool userAta vaultAta mint
+local macro "slot!" : term => `(by simp [poolMetas])
+
+/-- `processInit` runs from the serialized pre-state of an `Init` transaction. -/
+private theorem init_handler (S : ChainTxSetup c M [user] ix pid)
+    (size : (S.slots.acct ⟨1, slot!⟩).data.size = 576) :
+    ∃ t, processInit (AccountView.dataPtr (S.slots.slotPtr 1)) (AccountView.keyPtr (S.slots.slotPtr 0))
+      (S.slots.sPre.readU64 ((TxBuilderAuto.ixSlice S.slots).ptr + 1)) S.slots.sPre = .ok () t := by
+  have f₁ := S.facts 1 slot!
+  have g₁ := f₁.field (off := PoolHdr.magicOff) (w := 4) (by rw [size]; decide)
+  have g₂ := f₁.field (off := PoolHdr.adminOff) (w := 32) (by rw [size]; decide)
+  have g₃ := f₁.field (off := PoolHdr.totalDepositsOff) (w := 8) (by rw [size]; decide)
+  have g₄ := f₁.field (off := PoolHdr.totalLockedOff) (w := 8) (by rw [size]; decide)
+  have g₅ := f₁.field (off := PoolHdr.feeBpsOff) (w := 8) (by rw [size]; decide)
+  have key := Nat.le_of_lt (S.facts 0 slot!).keySpan.2
+  have kd := S.key_data_disjoint (i := ⟨0, slot!⟩) (j := ⟨1, slot!⟩) (Fin.ne_of_val_ne Nat.one_ne_zero)
+    (off := PoolHdr.adminOff) (w := 32) (by rw [size]; decide)
+  unfold processInit
+  -- no dirty-slot footprint is needed here, so the slot pointers can be opaque too
+  generalize TxSlotBundle.slotPtr (ChainTxSetup.slots S) 0 = a₀ at *
+  generalize TxSlotBundle.slotPtr (ChainTxSetup.slots S) 1 = a₁ at *
+  svm_chain_fwd S
+
+/-- The `Init` arm of the real `entrypoint` runs `processInit` after its account and instruction checks. -/
+private theorem init_entry (S : ChainTxSetup c M [user] ix pid) (tag : byteArrayRead ix 0 = 0)
+    (packet : 9 ≤ ix.size) (owner : (S.slots.acct ⟨1, slot!⟩).owner = pid)
+    (size : (S.slots.acct ⟨1, slot!⟩).data.size = 576)
+    (uninit : byteArrayReadU32 (S.slots.acct ⟨1, slot!⟩).data 0 = 0)
+    {t : SvmState} (run : processInit (AccountView.dataPtr (S.slots.slotPtr 1)) (AccountView.keyPtr (S.slots.slotPtr 0))
+      (S.slots.sPre.readU64 ((TxBuilderAuto.ixSlice S.slots).ptr + 1)) S.slots.sPre = .ok () t) :
+    entrypoint ACC_MEM_LO S.slots.sPre = .ok () t := by
+  have f₁ := S.facts 1 slot!
+  have nd : ∀ j : Fin (poolMetas user pool userAta vaultAta mint).length, j.val < 6 → S.slots.nonDup j = true :=
+    fun _ _ => rfl
+  have hp := TxForward.fwd_unpack6 S.slots Err.invalidAccountData (by simp [poolMetas]) nd
+  have sig := (S.facts 0 slot!).signer_ne (List.mem_singleton_self _)
+  have w₁ := f₁.writable_ne (S.metaWritable ⟨1, slot!⟩ rfl)
+  have w₂ := (S.facts 2 slot!).writable_ne (S.metaWritable ⟨2, slot!⟩ rfl)
+  have w₃ := (S.facts 3 slot!).writable_ne (S.metaWritable ⟨3, slot!⟩ rfl)
+  have own := f₁.owned owner
+  have len : S.slots.sPre.readU64 (S.slots.slotPtr 1 + ABI.accDataLenOffset) = POOL_SIZE := by
+    rw [f₁.dataLen, size]; rfl
+  have op := S.ixTag 0 (by change 0 < _; omega) tag
+  have mag : S.slots.sPre.readU32 (AccountView.dataPtr (S.slots.slotPtr 1)) = 0 := by
+    have r := f₁.readU32 0 (by rw [size]; decide)
+    rw [u64_add_0] at r; exact r.trans uninit
+  have m₁ : (1 : UInt64) ≤ (TxBuilderAuto.ixSlice S.slots).len :=
+    UInt64.le_iff_toNat_le.mpr (by rw [S.ixLen]; change 1 ≤ _; omega)
+  have m₉ : (1 : UInt64) + 8 ≤ (TxBuilderAuto.ixSlice S.slots).len :=
+    UInt64.le_iff_toNat_le.mpr (by rw [S.ixLen]; change 9 ≤ _; omega)
+  unfold entrypoint PoolAccs.unpack
+  svm_chain_fwd S using [hp, run]
+/-- A constructed `Init` transaction: the real `entrypoint` succeeds, writes only the pool's data, and
+    the pool header reads back initialized with the caller as admin and the instruction's fee. -/
+theorem init_step (S : ChainTxSetup c M [user] ix pid) (tag : byteArrayRead ix 0 = 0) (packet : 9 ≤ ix.size)
+    (owner : (S.slots.acct ⟨1, slot!⟩).owner = pid) (size : (S.slots.acct ⟨1, slot!⟩).data.size = 576)
+    (uninit : byteArrayReadU32 (S.slots.acct ⟨1, slot!⟩).data 0 = 0) :
+    ∃ t, entrypoint ACC_MEM_LO S.slots.sPre = .ok () t ∧
+      MemStackOr S.slots.sPre t (dirtyData S.slots [⟨1, slot!⟩]) ∧
+      PoolHdr.read t (AccountView.dataPtr (S.slots.slotPtr 1)) =
+        ⟨POOL_MAGIC, user, 0, 0, byteArrayReadU64 ix 1⟩ := by
+  obtain ⟨t, run⟩ := init_handler S size
+  have f₀ := S.facts 0 slot!
+  have f₁ := S.facts 1 slot!
+  have hDisj := S.key_data_disjoint (i := ⟨0, slot!⟩) (j := ⟨1, slot!⟩) (Fin.ne_of_val_ne Nat.one_ne_zero)
+    (off := 0) (w := PoolHdr.size) (by rw [size]; decide)
+  rw [u64_add_0] at hDisj
+  have hv := f₁.spanValid (w := PoolHdr.size) (by rw [size]; decide)
+  obtain ⟨post, writes⟩ := processInit_spec hv f₀.keySpan hDisj run
+  refine ⟨t, init_entry S tag packet owner size uninit run,
+    S.slots.dirty_of_structWrites (i := ⟨1, slot!⟩) rfl (List.mem_singleton_self _) hv (by rw [size]; decide)
+      (fun g hg => PoolHdr.fieldSpans_fit g hg) writes, ?_⟩
+  rw [post, show readPubkey S.slots.sPre (AccountView.keyPtr (S.slots.slotPtr 0)) = user from f₀.key,
+    S.ixWord 1 (by change 1 + 8 ≤ _; omega)]
+  rfl
+
+/-- **Two constructive `Init` transactions on two pools** (`ConstructiveChainAuto`): a
+    `ProgramAgaveTrace` over the real `entrypoint`. The second transaction's preconditions come from
+    the first one's frame (`view`), its `ChainTxSetup` reuses the committed `ChainDataBounded`, the
+    first pool's committed header survives the second transaction, and a foreign account is preserved
+    bit-for-bit across the whole trace. -/
+theorem init_two_pools_trace {P : AgavePolicy} {c₀ : Chain} {poolA poolB foreign : Pubkey}
+    {ixA ixB : ByteArray} {a b fa : ChainAcct} (hc : ChainDataBounded c₀)
+    (keysA : ((poolMetas user poolA userAta vaultAta mint).map TxAccMeta.key).Nodup)
+    (keysB : ((poolMetas user poolB userAta vaultAta mint).map TxAccMeta.key).Nodup) (hAB : poolA ≠ poolB)
+    (signed : P.Signed [user]) (hA : c₀.accts poolA = some a) (hB : c₀.accts poolB = some b)
+    (ownA : a.owner = pid) (ownB : b.owner = pid) (sizeA : a.data.size = 576) (sizeB : b.data.size = 576)
+    (freshA : byteArrayReadU32 a.data 0 = 0) (freshB : byteArrayReadU32 b.data 0 = 0)
+    (tagA : byteArrayRead ixA 0 = 0) (tagB : byteArrayRead ixB 0 = 0)
+    (lenA : 9 ≤ ixA.size ∧ ixA.size ≤ PACKET_DATA_SIZE) (lenB : 9 ≤ ixB.size ∧ ixB.size ≤ PACKET_DATA_SIZE)
+    (hForeign : c₀.accts foreign = some fa) (out : foreign ∉ [poolA, poolB]) :
+    ∃ c₂, P.Trace pid entrypoint c₀ c₂ ∧ ConstructiveChainTrace P pid entrypoint [poolA, poolB] c₀ c₂ ∧
+      c₂.accts foreign = some fa ∧
+      PoolHdr.readBytes (c₂.acctOrEmpty poolA).data = ⟨POOL_MAGIC, user, 0, 0, byteArrayReadU64 ixA 1⟩ ∧
+      PoolHdr.readBytes (c₂.acctOrEmpty poolB).data = ⟨POOL_MAGIC, user, 0, 0, byteArrayReadU64 ixB 1⟩ := by
+  have count (p : Pubkey) : (poolMetas user p userAta vaultAta mint).length ≤ MAX_TX_ACCOUNTS := by
+    change 6 ≤ 255; decide
+  -- tx 1: `Init` on pool A
+  let SA : ChainTxSetup c₀ (poolMetas user poolA userAta vaultAta mint) [user] ixA pid :=
+    ⟨hc, count _, lenA.2, keysA⟩
+  have eA : SA.slots.acct ⟨1, slot!⟩ = a := (SA.acct_eq _ poolA).trans (acctOrEmpty_of_lookup hA)
+  obtain ⟨t₁, run₁, frame₁, hdr₁⟩ :=
+    init_step SA tagA lenA.1 (by rw [eA]; exact ownA) (by rw [eA]; exact sizeA) (by rw [eA]; exact freshA)
+  have p₁ := constructive_agave_step (P := P) SA signed run₁ frame₁ (by svm_slots_writable)
+  -- tx 2: `Init` on pool B, whose account tx 1 left untouched
+  let SB : ChainTxSetup _ (poolMetas user poolB userAta vaultAta mint) [user] ixB pid :=
+    ⟨p₁.bounded, count _, lenB.2, keysB⟩
+  have eB : SB.slots.acct ⟨1, slot!⟩ = b :=
+    (SB.acct_eq _ poolB).trans ((p₁.view poolB (show poolB ∉ [poolA] by simpa using hAB.symm)).trans
+      (acctOrEmpty_of_lookup hB))
+  obtain ⟨t₂, run₂, frame₂, hdr₂⟩ :=
+    init_step SB tagB lenB.1 (by rw [eB]; exact ownB) (by rw [eB]; exact sizeB) (by rw [eB]; exact freshB)
+  have p₂ := constructive_agave_step (P := P) SB signed run₂ frame₂ (by svm_slots_writable)
+  have tr := p₁.chain.trans p₂.chain
+  have rA := p₁.readStruct (List.mem_singleton_self _) poolA (svm_codec PoolHdr) (by rw [eA, sizeA]; decide)
+  have rB := p₂.readStruct (List.mem_singleton_self _) poolB (svm_codec PoolHdr) (by rw [eB, sizeB]; decide)
+  refine ⟨_, tr.trace, tr, tr.lookup out hForeign, ?_, rB.trans hdr₂⟩
+  rw [p₂.view poolA (show poolA ∉ [poolB] by simpa using hAB)]
+  exact rA.trans hdr₁
+
+end ChainShowcase
+
 open Lean Elab Command in
 #eval show CommandElabM Unit from liftTermElabM (Hygiene.auditNamespace "Examples.TypedPerpPool.")
 
