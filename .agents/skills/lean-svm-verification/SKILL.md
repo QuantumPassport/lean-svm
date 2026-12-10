@@ -324,6 +324,10 @@ stack spend `k`, slot), `AccRegion`, `WallOf` and `DisjointSpans`, and bridges t
 `svm_disjoint_spans` and `svm_within` for footprint and disjointness goals.
 See [§31. AccountFrameAuto](references/account-frame-auto.md) for checked examples.
 
+**C17. Chain transaction commits.** Use `LeanSVM.Verify.TxCommitAuto` to unpack a successful
+`executeChainTxn`, then lift a data-only frame to typed record, byte, SPL and account database
+observations with `svm_commit_wire`. See [§33. TxCommitAuto](references/tx-commit-auto.md) for checked examples.
+
 **D. Hygiene gate.** `import LeanSVM.Verify.Hygiene`, then in a CI file:
 
 ```lean

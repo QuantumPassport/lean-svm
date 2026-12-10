@@ -225,6 +225,76 @@ private theorem commit_vault_receipt {c : Chain} {metas : List TxAccMeta} {signe
   · have : i = ⟨1, by decide⟩ := Fin.ext h1; subst this; exact hkV hi.symm
   · have : i = ⟨2, by decide⟩ := Fin.ext (List.mem_singleton.mp h2); subst this; exact hkR hi.symm
 
+/-- Lift a successful deposit from the real entrypoint to both persistent records.
+    The three-slot prefix may be followed by arbitrary transaction metas. -/
+theorem entrypoint_deposit_commit_wire {c c' : Chain} {metas : List TxAccMeta} {signers : List Pubkey}
+    {ix : ByteArray} {progId : Pubkey} (bounds : AgaveTxBounds c metas signers ix)
+    (room : 1 ≤ ix.size) (opcode : byteArrayRead ix 0 = 1)
+    (exec : executeChainTxn c progId entrypoint metas signers ix = c') (changed : c' ≠ c) :
+    ∃ u : VaultAccs.Bundle c metas signers ix progId,
+      let v := c'.acctOrEmpty u.vaultKey
+      let r := c'.acctOrEmpty u.receiptKey
+      let beforeV := VaultState.readBytes u.vaultAcct.data
+      let beforeR := UserReceipt.readBytes u.receiptAcct.data
+      let amount := u.tx.sPre.readU64 (afterAccsPtr ACC_MEM_LO u.tx.specs + 8 + 1)
+      c'.accts u.vaultKey = some v ∧ c'.accts u.receiptKey = some r ∧
+      VaultState.readBytes v.data = { beforeV with totalDeposits := beforeV.totalDeposits + amount } ∧
+      UserReceipt.readBytes r.data = { beforeR with balance := beforeR.balance + amount } ∧
+      v.lamports = u.vaultAcct.lamports ∧
+      (∀ key, TxCommitAuto.CleanKey u.tx [1, 2] key →
+        (c.accts key = none → metaIsWritable metas key = false) → c'.accts key = c.accts key) := by
+  obtain ⟨post, run, _⟩ :=
+    (TxCommitAuto.ChainWireEnv.of_execute (mkCanonBundle bounds (Nat.zero_le _)) exec changed).unpack
+  obtain ⟨u, _, _, deposit⟩ := peel_nonInit bounds (by decide) room opcode run
+  simp only [show ((1 : UInt8) == 1) = true from rfl, ↓reduceIte] at deposit
+  let wire := TxCommitAuto.ChainWireEnv.of_run u.tx exec run
+  let v : Fin 3 := ⟨1, by decide⟩
+  let r : Fin 3 := ⟨2, by decide⟩
+  have nv := u.allNonDup v
+  have nr := u.allNonDup r
+  have wv : metaIsWritable metas (u.tx.key v) = true := u.vault_writable
+  have wr : metaIsWritable metas (u.tx.key r) = true := u.receipt_writable
+  have oldV : u.tx.acct v = u.vaultAcct := TxCommitAuto.acctOrEmpty_eq u.vault_some
+  have oldR : u.tx.acct r = u.receiptAcct := TxCommitAuto.acctOrEmpty_eq u.receipt_some
+  have fitV : VaultState.size.toNat ≤ (u.tx.acct v).data.size := by
+    rw [oldV, u.vault_size]
+    exact Nat.le_refl _
+  have fitR : UserReceipt.size.toNat ≤ (u.tx.acct r).data.size := by
+    rw [oldR, u.receipt_size]
+    exact Nat.le_refl _
+  have disjoint := u.disj_data (i := v) (j := r) (szI := VaultState.size) (szJ := UserReceipt.size)
+    (by decide) fitV fitR
+  obtain ⟨readV, readR, _, _, _, writes⟩ :=
+    processDeposit_conserves u.vault_spanValid u.receipt_spanValid disjoint deposit
+  have frame : MemStackOr u.tx.sPre wire.post (u.tx.inDirtyDataSlots [1, 2]) :=
+    writes.weaken fun _ hx => hx.elim
+      (u.tx.inFieldSpan_sub_dirty nv (by decide) u.vault_spanValid fitV (by decide))
+      (u.tx.inFieldSpan_sub_dirty nr (by decide) u.receipt_spanValid fitR (by decide))
+  have preV := VaultState.readBytes_eq_read_pre u.tx nv fitV
+  have preR := UserReceipt.readBytes_eq_read_pre u.tx nr fitR
+  rw [oldV] at preV
+  rw [oldR] at preR
+  change VaultState.read post (u.tx.dataPtr v.val) = _ at readV
+  change UserReceipt.read post (u.tx.dataPtr r.val) = _ at readR
+  change _ = VaultState.read u.tx.sPre (u.tx.dataPtr v.val) at preV
+  change _ = UserReceipt.read u.tx.sPre (u.tx.dataPtr r.val) at preR
+  rw [← preV] at readV
+  rw [← preR] at readR
+  refine ⟨u, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · change c'.accts (u.tx.key v) = some (c'.acctOrEmpty (u.tx.key v))
+    svm_commit_wire with wire
+  · change c'.accts (u.tx.key r) = some (c'.acctOrEmpty (u.tx.key r))
+    svm_commit_wire with wire
+  · change VaultState.readBytes (c'.acctOrEmpty (u.tx.key v)).data = _
+    svm_commit_wire with wire
+  · change UserReceipt.readBytes (c'.acctOrEmpty (u.tx.key r)).data = _
+    svm_commit_wire with wire
+  · change (c'.acctOrEmpty (u.tx.key v)).lamports = _
+    have oldLamports : (u.tx.acct v).lamports = u.vaultAcct.lamports := congrArg ChainAcct.lamports oldV
+    svm_commit_wire with wire
+  · intro key clean notNew
+    svm_commit_wire with wire
+
 theorem entrypoint_deposit_chain_conserves {c : Chain} {metas : List TxAccMeta} {signers : List Pubkey} {ix : ByteArray} {progId : Pubkey}
     (hB : AgaveTxBounds c metas signers ix) (hFit : 1 ≤ ix.size) (hOp : byteArrayRead ix 0 = 1) {sPost : SvmState}
     (h : entrypoint ACC_MEM_LO (serializeTx c metas signers ix progId) = .ok () sPost) :
