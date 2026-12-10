@@ -164,7 +164,7 @@ theorem executeGuards_sound {source : AccountView} {s s' : SvmState}
     s' = s ∧ requireTransferringFlag source s = .ok () s ∧
       (∀ payload, ¬ ExtensionAt s (AccountView.dataPtr source) CpiGuard
         (s.readU64 (source + ABI.accDataLenOffset) - TLV_START_OFF) TLV_START_OFF payload) ∧
-      s.readU8 (AccountView.dataPtr source + 109) = 0 := by
+      s.readU32 (AccountView.dataPtr source + 109) = 0 := by
   unfold executeGuards at h
   obtain ⟨_, hFlag, h⟩ := SvmPeel.bind_pureM_ok h
   have h := SvmPeel.bind_dataLen_ok h
@@ -172,8 +172,8 @@ theorem executeGuards_sound {source : AccountView} {s s' : SvmState}
   obtain ⟨-, hType, -⟩ := requireTransferringFlag_spec hFlag
   have long : TLV_START_OFF ≤ s.readU64 (source + ABI.accDataLenOffset) := hType.2.2.2.2.2.2.1
   obtain ⟨-, hAbsent⟩ := requireNoExtension_spec hNoExt
-  obtain ⟨hSame, -, hNat8⟩ := requireNonNativeAccount_spec hNative
-  refine ⟨hSame, hFlag, ?_, hNat8⟩
+  obtain ⟨hSame, hNat, -⟩ := requireNonNativeAccount_spec hNative
+  refine ⟨hSame, hFlag, ?_, hNat⟩
   rcases hAbsent with b | b | ⟨-, -, absent⟩
   · exact absurd long (by rw [b]; decide)
   · exact absurd long (by rw [b]; decide)

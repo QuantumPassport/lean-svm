@@ -1017,13 +1017,13 @@ open Lean Elab Tactic Compose in
   footprint into `W` (syntactically for `WallOf` lists, else by `svm_frame_arith`) and bounding
   the stack budget by `omega`;
 * `svm_step_compose [h₁, …, hₙ]`: the same with an explicit chain;
-* `svm_step_compose [h₁, …, hₙ] as h` / `svm_step_compose as h`: add the composite step `h` with
+* `svm_step_compose [h₁, …, hₙ] => h` / `svm_step_compose => h`: add the composite step `h` with
   the union footprint (concatenated `WallOf` lists) and the summed budget. -/
-syntax (name := svmStepCompose) "svm_step_compose" (" [" term,* "]")? (" as " ident)? : tactic
+syntax (name := svmStepCompose) "svm_step_compose" (" [" term,* "]")? (" => " ident)? : tactic
 
 open Lean Meta Elab Tactic Compose in
 elab_rules : tactic
-  | `(tactic| svm_step_compose $[[$hs,*]]? $[as $n]?) => withMainContext do
+  | `(tactic| svm_step_compose $[[$hs,*]]? $[=> $n]?) => withMainContext do
     let explicit ← match hs with
       | some hs => some <$> hs.getElems.mapM fun h => do linkOfTerm (← elabTerm h none)
       | none => pure none
@@ -1045,7 +1045,7 @@ elab_rules : tactic
       let g ← getMainGoal
       let tgt := (← instantiateMVars (← g.getType)).consumeMData
       unless tgt.isAppOfArity ``StepFrame 4 do
-        throwError "svm_step_compose: the goal is not a `StepFrame`; use `as h`"
+        throwError "svm_step_compose: the goal is not a `StepFrame`; use `=> h`"
       let (Wg, kg, src, dst) := (tgt.getArg! 0, tgt.getArg! 1, tgt.getArg! 2, tgt.getArg! 3)
       let chain ← match explicit with
         | some c => do checkChain c src dst; pure c
@@ -1196,11 +1196,11 @@ private theorem six_steps {d m pL pS : AccRegion} {s s₁ s₂ s₃ s₄ s₅ s�
     have frame : StepFrame (WallOf [d, m, pL]) 16 s s₆ := by svm_step_compose
     exact ⟨frame, frame.unchanged_at hd (i := 3) (by simp) (by svm_wall_sub) hv hHi⟩
 
-/-- `as` form: the union footprint and the summed budget. -/
+/-- `=> h` form: the union footprint and the summed budget. -/
 private theorem compose_as {a b : AccRegion} {s s₁ s₂ : SvmState}
     (h₁ : StepFrame (WallOf [a]) 8 s s₁) (h₂ : StepFrame (WallOf [b]) 0 s₁ s₂) :
     StepFrame (WallOf [a, b]) 8 s s₂ := by
-  svm_step_compose [h₁, h₂] as h
+  svm_step_compose [h₁, h₂] => h
   exact h.relax (Nat.le_refl _)
 
 /-- An explicit chain must be contiguous. -/
@@ -1210,12 +1210,15 @@ private theorem compose_explicit {a : AccRegion} {s s₁ s₂ : SvmState}
   fail_if_success svm_step_compose [h₂, h₁]
   svm_step_compose [h₁, h₂]
 
-/-- `as` without a list: the maximal local chain, with concatenated walls. -/
+/-- `=> h` without a list: the maximal local chain, with concatenated walls. -/
 private theorem compose_as_auto {a b : AccRegion} {s s₁ s₂ : SvmState}
     (h₁ : StepFrame (WallOf [a]) 8 s s₁) (h₂ : StepFrame (WallOf [b]) 0 s₁ s₂) :
     StepFrame (WallOf [a, b]) (8 + 0) s s₂ := by
-  svm_step_compose as h
+  svm_step_compose => h
   exact h
+
+/-- The composite form adds no global keyword: `as` stays an ordinary identifier. -/
+private example : (let as := 1; as + 1) = 2 := rfl
 
 /-- Pairs without a local fact are proved arithmetically. -/
 private theorem disjoint_arith {p q r : Ptr} (hpq : spansDisjoint p 64 q 64)

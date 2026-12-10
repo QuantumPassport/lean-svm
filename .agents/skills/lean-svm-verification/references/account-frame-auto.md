@@ -111,7 +111,7 @@ sub-regions that lie `Within` it, for example an account's header and one array 
   `SymFrame`/`StackStep` pairs with equal endpoints (the `hframe`/`hstack` accumulators of
   `svm_symexec`), from `s` to `t`. It lifts each footprint into `W` with `svm_wall_sub` and
   bounds the summed budget by `omega`. `svm_step_compose [h₁, …, hₙ]` uses an explicit chain.
-  `svm_step_compose [h₁, …] as h` and `svm_step_compose as h` instead add the composite
+  `svm_step_compose [h₁, …] => h` and `svm_step_compose => h` instead add the composite
   step with its union footprint (concatenated `WallOf` lists) and summed budget.
 - `svm_wall_sub` closes `∀ x, W x → V x`. Equal footprints, `False`, and `WallOf` sublists
   are handled syntactically. Footprints joined by `∨` and `WallOf` lists are split into atoms.

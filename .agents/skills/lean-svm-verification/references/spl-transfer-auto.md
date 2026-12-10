@@ -23,8 +23,42 @@ both balances unchanged) or a **distinct** transfer (`amt ≤ src`, no `dst` ove
 #check @SplTransferEffect.frame                 -- bytes outside the footprint are untouched
 ```
 
-The theorems also export `SplTransferPrivileges` (`SplSignedPrivileges` for the PDA variant): in the
-distinct branch the accounts are writable and the authority signed (or is the exact off-curve PDA).
+The theorems also export `SplTransferPrivileges` (`SplSignedPrivileges` for the PDA variant),
+**unconditionally** (self-transfers included): both accounts are writable, and the authority signed
+(or is the exact off-curve PDA derived from the seeds).
+
+### Full `PostGen` state-level specs
+
+`spl_transfer_checked_postgen_spec` / `spl_transfer_checked_signed_postgen_spec` are the strongest
+state-level statements; the `*_full_spec` theorems are their corollaries. They return
+`SplTransferPostGen s t src mint dst authority amt` plus the `SymFrame`, the privileges, the stack drop
+(376 / 448) and the preserved `slot`, `cpiHandler` and `callerProgramId`.
+
+`SplTransferPostGen` bundles, for self, distinct, delegated and native-wSOL transfers alike:
+
+- `effect : SplTransferEffect` and the general footprint `frame` (`SplTransferFootprintGen`: source
+  `data[64,129)`, destination `data[64,72)` and both lamport fields, so the delegate allowance and the native
+  wSOL lamport bytes), plus the `tight` footprint when the source has no delegate;
+- `pre : SplSelfPre s …` (pre-state): writable accounts, token-program owners, 165-byte data, `state = 1` and
+  both `mint` fields equal to the mint account's key;
+- post-state fields on `src` and `dst`: owner, length, `mint`, `owner`, `state`, the `is_native` `u32` at
+  `data+109`, the destination `u32` delegate tag at `data+72`, and a cleared source delegate stays cleared;
+- `distinct`: when `accKey src ≠ accKey dst`, the **owner-or-delegate** authorization
+  (`splOwner s src = accKey s authority ∨ s.readU32 (dataPtr src + 72) = 1`) and that source and destination
+  agree on `is_native ≠ 0`.
+
+```lean
+#check @spl_transfer_checked_postgen_spec
+#check @spl_transfer_checked_signed_postgen_spec
+#check @SplTransferPostGen
+#check @SplSelfPre
+#check @tokenTransferChecked_self_ok
+#check @tokenTransferCheckedSigned_self_ok
+```
+
+The self-transfer lemmas (`tokenTransferChecked_self_ok`, `tokenTransferCheckedSigned_self_ok`) take
+`+ 253`-byte bounds on `src`/`dst`, bounds on `mint` and the authority, and export `SplSelfPre` and the
+signer (or PDA) fact next to the exact no-op memory frame.
 
 Hypotheses are `CpiPolicyAgave`, `StackRoom s 376` (`449` signed), `TransferGeometry` (serialized bounds,
 like `AgaveAuto.TransferContext` without distinctness), and `slots : accKey src ≠ accKey dst →
@@ -106,15 +140,31 @@ example {s t : SvmState} {token src mint dst authority : AccountView} {amt : UIn
   exact SplTransferEffect.conserves ‹_›
 ```
 
+`PostGen` consumers read the exported fields directly:
+
+```lean
+open LeanSVM.Verify.SplTransferAuto in
+example {s t : SvmState} {token src mint dst authority : AccountView} {amt : UInt64} {decimals : UInt8}
+    (policy : CpiPolicyAgave (bytesToPubkey s.callerProgramId) s.cpiHandler)
+    (room : MathSpecs.StackRoom s 376) (geo : TransferGeometry s token src mint dst authority)
+    (slots : accKey s src ≠ accKey s dst → spansDisjoint src 253 dst 253)
+    (run : CPI.tokenTransferChecked token src mint dst authority amt decimals s = .ok () t) :
+    splMint t src = accKey s mint ∧ s.mem (authority + ABI.accIsSignerOffset) ≠ 0 ∧
+      (accKey s src ≠ accKey s dst →
+        splOwner s src = accKey s authority ∨ s.readU32 (AccountView.dataPtr src + 72) = 1) := by
+  obtain ⟨post, -, priv, -⟩ := spl_transfer_checked_postgen_spec policy room geo slots run
+  exact ⟨post.srcMint, priv.2.2, fun ne => (post.distinct ne).1⟩
+```
+
 See `Examples/Vault.lean` (`sweepSpl_conserves`, `sweepSpl_self_noop`) and
-`Examples/TypedTransferHook.lean` (`executeGuards_sound`).
+`Examples/TypedTransferHook.lean` (`executeGuards_sound`, which concludes the full `u32` `is_native = 0`).
 
 ### Limits
 
 - Token-2022 transfers are rejected by `defaultCpiHandler` (`rc = 1`); the transfer specs are SPL v1 only.
-- **Not delivered at state level:** the exact delegate-allowance and native-wSOL lamport bytes. At state
-  level only debit/credit/no-op, the `transferWrites` frame and the privileges are exact; delegate and
-  lamport effects are exact only at handler level (`spl_transfer_checked_handler_spec`). Lifting them needs
-  the `cpiAddrWritable` writeback for `data[64,129)` and the lamport spans through the stack-buffer decode.
-- Self-transfers do not export the writable/signer privilege facts that the distinct branch carries.
+- **Exact delegate/lamport values are handler-level only.** At state level `SplTransferPostGen` places the
+  delegate allowance and native-wSOL lamport bytes inside the general footprint, but their exact new values
+  come from `spl_transfer_checked_handler_spec`.
+- The owner-or-delegate authorization is exported for **distinct** accounts only: `defaultCpiHandler` returns
+  a self-transfer as a no-op without checking it (the writable and signer privileges are still certified).
 - `requireSafeAccountTlv` walks the TLV region once per rejected type (seven walks).
